@@ -1,0 +1,15 @@
+/target
+**/*.rs.bk
+*.pdb
+*.log
+.DS_Store
+Thumbs.db
+
+# Local scratch, internal notes, and user-specific config/state
+/docs/superpowers/
+*.png
+*.jpg
+!docs/screenshots/*.png
+!docs/screenshots/*.jpg
+config.json
+snapshot.json

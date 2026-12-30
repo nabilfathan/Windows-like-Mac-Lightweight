@@ -1,0 +1,1213 @@
+use crate::appbar::screen_width;
+use crate::backdrop::BackdropBuffer;
+use crate::canvas::{Canvas, Rgba};
+use crate::control_center::{query_wifi_ssid, ControlCenterState};
+use crate::state::Config;
+use crate::theme::Theme;
+use crate::tray::shell_open;
+use std::os::windows::process::CommandExt;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetWindowThreadProcessId, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    SW_SHOW,
+};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TopPopoverKind {
+    None,
+    Wifi { anchor_x: i32 },
+    Bluetooth { anchor_x: i32 },
+    Sound { anchor_x: i32 },
+    Battery { anchor_x: i32 },
+}
+
+impl TopPopoverKind {
+    pub fn is_open(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub fn is_same_type(self, other: Self) -> bool {
+        std::mem::discriminant(&self) == std::mem::discriminant(&other)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PopoverHit {
+    None,
+    WifiToggle,
+    WifiNetwork(usize),
+    WifiOther,
+    WifiSettings,
+    BtToggle,
+    BtDevice(usize),
+    BtSettings,
+    SoundMute,
+    SoundSlider,
+    SoundOutput(usize),
+    SoundSettings,
+    BatterySettings,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TrayGlyphKind {
+    Gamepad,
+    Discord,
+    Chat,
+    Cloud,
+    Plane,
+    Music,
+    DockBar,
+    Nvidia,
+    Drop,
+}
+
+#[derive(Clone)]
+pub struct TrayAppInfo {
+    pub exe_key: String,
+    pub label: String,
+    pub glyph: TrayGlyphKind,
+    pub cmd: String,
+    pub args: String,
+}
+
+#[derive(Clone)]
+pub struct WifiNetwork {
+    pub ssid: String,
+    pub secured: bool,
+    pub connected: bool,
+}
+
+#[derive(Clone)]
+pub struct BtDevice {
+    pub id: String,
+    pub name: String,
+    pub connected: bool,
+    pub pending: bool,
+    pub kind: BtDeviceKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BtDeviceKind {
+    Audio,
+    Controller,
+    Other,
+}
+
+#[derive(Clone)]
+pub struct AudioEndpoint {
+    pub id: String,
+    pub name: String,
+    pub kind: AudioKind,
+    pub active: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AudioKind {
+    Display,
+    Headphones,
+    Speakers,
+}
+
+#[derive(Clone, Default)]
+pub struct PopoverData {
+    pub wifi_networks: Vec<WifiNetwork>,
+    pub wifi_loaded: bool,
+    pub bt_devices: Vec<BtDevice>,
+    pub bt_loaded: bool,
+    pub audio_outputs: Vec<AudioEndpoint>,
+    pub audio_loaded: bool,
+    pub tray_apps: Vec<TrayAppInfo>,
+}
+
+#[derive(Clone, Copy)]
+pub struct BatteryDetails {
+    pub pct: u8,
+    pub charging: bool,
+    pub ac_online: bool,
+    pub life_secs: Option<u32>,
+}
+
+pub fn read_battery_details() -> BatteryDetails {
+    unsafe {
+        let mut pwr = SYSTEM_POWER_STATUS::default();
+        if GetSystemPowerStatus(&mut pwr).is_ok() && pwr.BatteryLifePercent <= 100 {
+            let ac_online = pwr.ACLineStatus == 1;
+            let charging = ac_online && ((pwr.BatteryFlag & 8) != 0 || pwr.BatteryLifePercent < 100);
+            let life_secs = if pwr.BatteryLifeTime != u32::MAX && pwr.BatteryLifeTime > 0 {
+                Some(pwr.BatteryLifeTime)
+            } else {
+                None
+            };
+            BatteryDetails {
+                pct: pwr.BatteryLifePercent,
+                charging,
+                ac_online,
+                life_secs,
+            }
+        } else {
+            BatteryDetails {
+                pct: 100,
+                charging: false,
+                ac_online: true,
+                life_secs: None,
+            }
+        }
+    }
+}
+
+pub struct TopPopoverState {
+    pub kind: TopPopoverKind,
+    pub hovered: PopoverHit,
+    pub dragging_volume: bool,
+    pub wifi_toggle_pos: f32,
+    pub bt_toggle_pos: f32,
+    pub open_t: f32,
+    pub data: Arc<Mutex<PopoverData>>,
+}
+
+impl TopPopoverState {
+    pub fn new(wifi_on: bool, bt_on: bool) -> Self {
+        let s = Self {
+            kind: TopPopoverKind::None,
+            hovered: PopoverHit::None,
+            dragging_volume: false,
+            wifi_toggle_pos: if wifi_on { 1.0 } else { 0.0 },
+            bt_toggle_pos: if bt_on { 1.0 } else { 0.0 },
+            open_t: 0.0,
+            data: Arc::new(Mutex::new(PopoverData::default())),
+        };
+        s.refresh_tray_apps_async();
+        s
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.kind.is_open()
+    }
+
+    pub fn close(&mut self) {
+        self.kind = TopPopoverKind::None;
+        self.hovered = PopoverHit::None;
+        self.dragging_volume = false;
+        self.open_t = 0.0;
+    }
+
+    pub fn open(&mut self, kind: TopPopoverKind, cc: &ControlCenterState) {
+        self.kind = kind;
+        self.hovered = PopoverHit::None;
+        self.dragging_volume = false;
+        // Start fully opaque so raw unblurred background NEVER flickers through frame 1!
+        self.open_t = 1.0;
+        if let Ok(g) = cc.live.lock() {
+            self.wifi_toggle_pos = if g.wifi_connected { 1.0 } else { 0.0 };
+            self.bt_toggle_pos = if g.bluetooth_on { 1.0 } else { 0.0 };
+        }
+        match kind {
+            TopPopoverKind::Wifi { .. } => self.refresh_wifi_async(),
+            TopPopoverKind::Bluetooth { .. } => self.refresh_bt_async(),
+            TopPopoverKind::Sound { .. } => {
+                cc.refresh_volume_sync();
+                // Instant (<1ms) COM read right on open — no "Loading audio outputs..." flash!
+                let outs = query_audio_outputs();
+                if let Ok(mut d) = self.data.lock() {
+                    d.audio_outputs = outs;
+                    d.audio_loaded = true;
+                }
+            }
+            TopPopoverKind::Battery { .. } | TopPopoverKind::None => {}
+        }
+    }
+
+    pub fn step_anims(&mut self, dt: f32, wifi_on: bool, bt_on: bool) -> bool {
+        let mut moving = false;
+        if self.is_open() && self.open_t < 1.0 {
+            self.open_t = (self.open_t + dt * 6.5).min(1.0);
+            if self.open_t < 1.0 {
+                moving = true;
+            }
+        }
+        let wt = if wifi_on { 1.0 } else { 0.0 };
+        if (self.wifi_toggle_pos - wt).abs() > 0.005 {
+            self.wifi_toggle_pos += (wt - self.wifi_toggle_pos) * (dt * 18.0).min(1.0);
+            moving = true;
+        } else {
+            self.wifi_toggle_pos = wt;
+        }
+        let bt = if bt_on { 1.0 } else { 0.0 };
+        if (self.bt_toggle_pos - bt).abs() > 0.005 {
+            self.bt_toggle_pos += (bt - self.bt_toggle_pos) * (dt * 18.0).min(1.0);
+            moving = true;
+        } else {
+            self.bt_toggle_pos = bt;
+        }
+        moving
+    }
+
+    pub fn bounds(&self, bar_h: i32) -> Option<(i32, i32, i32, i32)> {
+        let (ax, w, h) = match self.kind {
+            TopPopoverKind::None => return None,
+            TopPopoverKind::Battery { anchor_x } => (anchor_x, 256, 152),
+            TopPopoverKind::Bluetooth { anchor_x } => {
+                let rows = self
+                    .data
+                    .lock()
+                    .map(|d| d.bt_devices.len().clamp(1, 5))
+                    .unwrap_or(1) as i32;
+                (anchor_x, 272, 108 + rows * 38)
+            }
+            TopPopoverKind::Sound { anchor_x } => {
+                let rows = self
+                    .data
+                    .lock()
+                    .map(|d| d.audio_outputs.len().clamp(1, 4))
+                    .unwrap_or(1) as i32;
+                (anchor_x, 276, 148 + rows * 34)
+            }
+            TopPopoverKind::Wifi { anchor_x } => {
+                let rows = self
+                    .data
+                    .lock()
+                    .map(|d| d.wifi_networks.len().clamp(1, 4))
+                    .unwrap_or(1) as i32;
+                (anchor_x, 274, 156 + rows * 34)
+            }
+        };
+        let sw = screen_width();
+        let x = (ax - w / 2).clamp(8, (sw - w - 8).max(8));
+        let y = bar_h + 6;
+        Some((x, y, w, h))
+    }
+
+    pub fn is_inside(&self, lx: i32, ly: i32, bar_h: i32) -> bool {
+        let Some((_, _, w, h)) = self.bounds(bar_h) else {
+            return false;
+        };
+        lx >= 0 && ly >= 0 && lx <= w && ly <= h
+    }
+
+    pub fn slider_volume_from_x(&self, lx: i32) -> f32 {
+        let x0 = 40.0f32;
+        let w = 192.0f32;
+        ((lx as f32 - x0) / w).clamp(0.0, 1.0)
+    }
+
+    pub fn hit_test(&self, lx: i32, ly: i32, bar_h: i32) -> PopoverHit {
+        let Some((_, _, w, h)) = self.bounds(bar_h) else {
+            return PopoverHit::None;
+        };
+        if lx < 0 || ly < 0 || lx > w || ly > h {
+            return PopoverHit::None;
+        }
+        match self.kind {
+            TopPopoverKind::None => PopoverHit::None,
+            TopPopoverKind::Battery { .. } => {
+                if ly >= h - 40 {
+                    PopoverHit::BatterySettings
+                } else {
+                    PopoverHit::None
+                }
+            }
+            TopPopoverKind::Bluetooth { .. } => {
+                if (12..=44).contains(&ly) && lx >= w - 62 {
+                    return PopoverHit::BtToggle;
+                }
+                if ly >= h - 40 {
+                    return PopoverHit::BtSettings;
+                }
+                let rows = self
+                    .data
+                    .lock()
+                    .map(|d| d.bt_devices.len().min(5))
+                    .unwrap_or(0);
+                if rows > 0 && ly >= 56 && ly < 56 + (rows as i32) * 38 {
+                    let idx = ((ly - 56) / 38) as usize;
+                    return PopoverHit::BtDevice(idx);
+                }
+                PopoverHit::None
+            }
+            TopPopoverKind::Sound { .. } => {
+                if (38..=68).contains(&ly) {
+                    if lx <= 38 {
+                        return PopoverHit::SoundMute;
+                    }
+                    if lx >= 38 && lx <= w - 34 {
+                        return PopoverHit::SoundSlider;
+                    }
+                }
+                if ly >= h - 40 {
+                    return PopoverHit::SoundSettings;
+                }
+                let rows = self
+                    .data
+                    .lock()
+                    .map(|d| d.audio_outputs.len().min(4))
+                    .unwrap_or(0);
+                if rows > 0 && ly >= 102 && ly < 102 + (rows as i32) * 34 {
+                    let idx = ((ly - 102) / 34) as usize;
+                    return PopoverHit::SoundOutput(idx);
+                }
+                PopoverHit::None
+            }
+            TopPopoverKind::Wifi { .. } => {
+                if (12..=44).contains(&ly) && lx >= w - 62 {
+                    return PopoverHit::WifiToggle;
+                }
+                if ly >= h - 40 {
+                    return PopoverHit::WifiSettings;
+                }
+                if ly >= h - 72 && ly < h - 42 {
+                    return PopoverHit::WifiOther;
+                }
+                let rows = self
+                    .data
+                    .lock()
+                    .map(|d| d.wifi_networks.len().min(4))
+                    .unwrap_or(0);
+                if rows > 0 && ly >= 78 && ly < 78 + (rows as i32) * 34 {
+                    let idx = ((ly - 78) / 34) as usize;
+                    return PopoverHit::WifiNetwork(idx);
+                }
+                PopoverHit::None
+            }
+        }
+    }
+
+    pub fn tray_apps_snapshot(&self) -> Vec<TrayAppInfo> {
+        self.data
+            .lock()
+            .map(|d| d.tray_apps.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn refresh_wifi_async(&self) {
+        let data = Arc::clone(&self.data);
+        std::thread::spawn(move || {
+            let nets = query_wifi_networks();
+            if let Ok(mut d) = data.lock() {
+                d.wifi_networks = nets;
+                d.wifi_loaded = true;
+            }
+        });
+    }
+
+    pub fn refresh_bt_async(&self) {
+        let data = Arc::clone(&self.data);
+        std::thread::spawn(move || {
+            let devs = query_bt_devices();
+            if let Ok(mut d) = data.lock() {
+                d.bt_devices = devs;
+                d.bt_loaded = true;
+            }
+        });
+    }
+
+    pub fn refresh_audio_async(&self) {
+        let data = Arc::clone(&self.data);
+        std::thread::spawn(move || {
+            let outs = query_audio_outputs();
+            if let Ok(mut d) = data.lock() {
+                d.audio_outputs = outs;
+                d.audio_loaded = true;
+            }
+        });
+    }
+
+    pub fn refresh_tray_apps_async(&self) {
+        let data = Arc::clone(&self.data);
+        std::thread::spawn(move || {
+            let apps = query_running_tray_apps();
+            if let Ok(mut d) = data.lock() {
+                d.tray_apps = apps;
+            }
+        });
+    }
+
+    pub fn render(
+        &self,
+        hwnd: HWND,
+        bar_h: i32,
+        cfg: &Config,
+        cc: &ControlCenterState,
+        backdrop: Option<&BackdropBuffer>,
+        wallpaper_bg: Option<&BackdropBuffer>,
+    ) {
+        if let Some((c, wx, wy)) = self.render_canvas(bar_h, cfg, cc, backdrop, wallpaper_bg) {
+            let alpha = (self.open_t.clamp(0.0, 1.0) * 255.0).round() as u8;
+            let slide = ((1.0 - self.open_t.clamp(0.0, 1.0)) * 10.0).round() as i32;
+            c.present_alpha(hwnd, wx, wy - slide, alpha);
+        }
+    }
+
+    pub fn render_canvas(
+        &self,
+        bar_h: i32,
+        cfg: &Config,
+        cc: &ControlCenterState,
+        backdrop: Option<&BackdropBuffer>,
+        wallpaper_bg: Option<&BackdropBuffer>,
+    ) -> Option<(Canvas, i32, i32)> {
+        let (wx, wy, w, h) = self.bounds(bar_h)?;
+        let bg_ref = backdrop.or(wallpaper_bg);
+        let theme = Theme::from_dark(cfg.dark_mode);
+        let mut c = Canvas::new(w, h);
+        c.clear(Rgba::new(0, 0, 0, 0));
+
+        // Unified Golden Gate frosted liquid glass surface (matching Control Center luminosity!)
+        c.draw_liquid_glass_panel(
+            0.0,
+            0.0,
+            w as f32,
+            h as f32,
+            18.0,
+            wx,
+            wy,
+            bg_ref,
+            theme.glass_body,
+            theme.glass_sheen,
+            theme.glass_border,
+            theme.glass_shadow,
+            cfg.dark_mode,
+        );
+
+        let fg = theme.text_primary;
+        let fg_sec = theme.text_secondary;
+        let use_sh = cfg.dark_mode;
+        let draw_lbl = |cv: &mut Canvas, txt: &str, x: i32, y: i32, tw: i32, th: i32, sz: i32, wt: u8, col: Rgba| {
+            if use_sh {
+                cv.draw_text_shadow(txt, x, y, tw, th, sz, wt, 0, col);
+            } else {
+                cv.draw_text(txt, x, y, tw, th, sz, wt, 0, col);
+            }
+        };
+
+        let draw_switch = |cv: &mut Canvas, x: f32, y: f32, pos: f32, hov: bool| {
+            let sw = 40.0f32;
+            let sh = 23.0f32;
+            let r = sh * 0.5;
+            let t = pos.clamp(0.0, 1.0);
+            if hov {
+                cv.stroke_rounded_rect(x - 1.5, y - 1.5, sw + 3.0, sh + 3.0, r + 1.5, 1.1, Rgba::new(255, 255, 255, 80));
+            }
+            let track = Rgba::lerp(theme.track_off, theme.accent, t);
+            cv.fill_rounded_rect(x, y, sw, sh, r, track);
+            let pad = 2.2;
+            let d = sh - pad * 2.0;
+            let tx = x + pad + (sw - pad * 2.0 - d) * t;
+            cv.fill_circle(tx + d * 0.5, y + sh * 0.5 + 0.8, d * 0.5, Rgba::new(0, 0, 0, 65));
+            cv.fill_circle(tx + d * 0.5, y + sh * 0.5, d * 0.5, Rgba::rgb(255, 255, 255));
+        };
+
+        let draw_hover_row = |cv: &mut Canvas, y: i32, rh: i32| {
+            let col = if cfg.dark_mode {
+                Rgba::new(255, 255, 255, 26)
+            } else {
+                Rgba::new(0, 0, 0, 16)
+            };
+            cv.fill_rounded_rect(8.0, y as f32, (w - 16) as f32, rh as f32, 9.0, col);
+        };
+
+        let footer_line_y = h - 42;
+        let data = self.data.lock().map(|d| d.clone()).unwrap_or_default();
+        let live = cc.live.lock().map(|g| g.clone()).unwrap_or_default();
+
+        match self.kind {
+            TopPopoverKind::None => return None,
+            TopPopoverKind::Battery { .. } => {
+                let bat = read_battery_details();
+                draw_lbl(&mut c, "Battery", 16, 14, 160, 22, 13, 3, fg);
+                let lvl = format!("Battery level: {}%", bat.pct);
+                draw_lbl(&mut c, &lvl, 16, 44, w - 32, 20, 12, 1, fg);
+                let src = if bat.charging {
+                    "Power Source: Power Adapter (Charging)"
+                } else if bat.ac_online {
+                    "Power Source: Power Adapter"
+                } else {
+                    "Power Source: Battery"
+                };
+                draw_lbl(&mut c, src, 16, 68, w - 32, 18, 11, 0, fg_sec);
+                let rem = if bat.charging {
+                    "Charging in progress".to_string()
+                } else if bat.ac_online && bat.pct >= 99 {
+                    "Fully charged on AC power".to_string()
+                } else if let Some(secs) = bat.life_secs {
+                    let hrs = secs / 3600;
+                    let mins = (secs % 3600) / 60;
+                    if hrs > 0 {
+                        format!("About {}h {:02}m remaining", hrs, mins)
+                    } else {
+                        format!("About {} min remaining", mins.max(1))
+                    }
+                } else if bat.ac_online {
+                    "Connected to AC power".to_string()
+                } else {
+                    "Calculating time remaining...".to_string()
+                };
+                draw_lbl(&mut c, &rem, 16, 88, w - 32, 18, 11, 0, fg_sec);
+
+                c.fill_rect(14, footer_line_y, w - 28, 1, theme.divider);
+                if self.hovered == PopoverHit::BatterySettings {
+                    draw_hover_row(&mut c, footer_line_y + 5, 30);
+                }
+                draw_lbl(&mut c, "Battery Settings...", 16, footer_line_y + 10, w - 32, 20, 12, 1, fg);
+            }
+            TopPopoverKind::Bluetooth { .. } => {
+                draw_lbl(&mut c, "Bluetooth", 16, 15, 160, 22, 13, 3, fg);
+                draw_switch(
+                    &mut c,
+                    (w - 56) as f32,
+                    15.0,
+                    self.bt_toggle_pos,
+                    self.hovered == PopoverHit::BtToggle,
+                );
+                c.fill_rect(14, 48, w - 28, 1, theme.divider);
+
+                if !live.bluetooth_on {
+                    draw_lbl(&mut c, "Bluetooth is turned off", 16, 62, w - 32, 24, 12, 0, fg_sec);
+                } else if data.bt_devices.is_empty() {
+                    let msg = if data.bt_loaded {
+                        "No paired devices found"
+                    } else {
+                        "Scanning Bluetooth devices..."
+                    };
+                    draw_lbl(&mut c, msg, 16, 62, w - 32, 24, 12, 0, fg_sec);
+                } else {
+                    for (i, dev) in data.bt_devices.iter().take(5).enumerate() {
+                        let ry = 56 + (i as i32) * 38;
+                        if self.hovered == PopoverHit::BtDevice(i) {
+                            draw_hover_row(&mut c, ry, 34);
+                        }
+                        let bx = 28.0f32;
+                        let by = (ry + 17) as f32;
+                        let badge = if dev.connected {
+                            theme.accent
+                        } else if cfg.dark_mode {
+                            Rgba::new(255, 255, 255, 40)
+                        } else {
+                            Rgba::new(0, 0, 0, 24)
+                        };
+                        c.fill_circle(bx, by, 13.0, badge);
+                        let icon_col = if dev.connected {
+                            Rgba::rgb(255, 255, 255)
+                        } else {
+                            fg
+                        };
+                        match dev.kind {
+                            BtDeviceKind::Audio => c.draw_headphones_glyph(bx, by, icon_col),
+                            BtDeviceKind::Controller => c.draw_gamepad_glyph(bx, by, icon_col),
+                            BtDeviceKind::Other => c.draw_bluetooth_icon_scaled(bx, by, 0.80, icon_col),
+                        }
+                        let short = truncate_str(&dev.name, 22);
+                        draw_lbl(&mut c, &short, 49, ry + 3, w - 104, 18, 12, 1, fg);
+                        let status_lbl = if dev.pending {
+                            "Updating..."
+                        } else if dev.connected {
+                            "Connected"
+                        } else {
+                            "Paired"
+                        };
+                        draw_lbl(&mut c, status_lbl, 49, ry + 18, w - 104, 14, 10, 0, fg_sec);
+                    }
+                }
+
+                c.fill_rect(14, footer_line_y, w - 28, 1, theme.divider);
+                if self.hovered == PopoverHit::BtSettings {
+                    draw_hover_row(&mut c, footer_line_y + 5, 30);
+                }
+                draw_lbl(&mut c, "Bluetooth Settings...", 16, footer_line_y + 10, w - 32, 20, 12, 1, fg);
+            }
+            TopPopoverKind::Sound { .. } => {
+                draw_lbl(&mut c, "Sound", 16, 12, 160, 22, 13, 3, fg);
+                let eff_vol = if live.muted { 0.0 } else { live.volume };
+                let vol_col = if self.hovered == PopoverHit::SoundMute {
+                    theme.accent
+                } else {
+                    fg_sec
+                };
+                c.draw_volume_icon(16.0, 47.0, vol_col, false);
+                c.draw_thin_slider(40.0, 52.5, 192.0, eff_vol, theme.track_off);
+                c.draw_volume_icon(242.0, 47.0, fg_sec, !live.muted && live.volume > 0.02);
+
+                c.fill_rect(14, 74, w - 28, 1, theme.divider);
+                draw_lbl(&mut c, "Output", 16, 80, 160, 18, 11, 2, fg_sec);
+
+                if data.audio_outputs.is_empty() {
+                    let msg = if data.audio_loaded {
+                        "Default Audio Device"
+                    } else {
+                        "Loading audio outputs..."
+                    };
+                    draw_lbl(&mut c, msg, 16, 104, w - 32, 24, 12, 0, fg_sec);
+                } else {
+                    for (i, ep) in data.audio_outputs.iter().take(4).enumerate() {
+                        let ry = 102 + (i as i32) * 34;
+                        if self.hovered == PopoverHit::SoundOutput(i) {
+                            draw_hover_row(&mut c, ry, 30);
+                        }
+                        let bx = 28.0f32;
+                        let by = (ry + 15) as f32;
+                        let badge = if ep.active {
+                            theme.accent
+                        } else if cfg.dark_mode {
+                            Rgba::new(255, 255, 255, 40)
+                        } else {
+                            Rgba::new(0, 0, 0, 24)
+                        };
+                        c.fill_circle(bx, by, 12.0, badge);
+                        let icon_col = if ep.active {
+                            Rgba::rgb(255, 255, 255)
+                        } else {
+                            fg
+                        };
+                        match ep.kind {
+                            AudioKind::Display => c.draw_display_glyph(bx, by, icon_col),
+                            AudioKind::Headphones => c.draw_headphones_glyph(bx, by, icon_col),
+                            AudioKind::Speakers => c.draw_speaker_box_glyph(bx, by, icon_col),
+                        }
+                        let short = truncate_str(&ep.name, 25);
+                        draw_lbl(&mut c, &short, 48, ry + 6, w - 64, 18, 12, if ep.active { 2 } else { 0 }, fg);
+                    }
+                }
+
+                c.fill_rect(14, footer_line_y, w - 28, 1, theme.divider);
+                if self.hovered == PopoverHit::SoundSettings {
+                    draw_hover_row(&mut c, footer_line_y + 5, 30);
+                }
+                draw_lbl(&mut c, "Sound Settings...", 16, footer_line_y + 10, w - 32, 20, 12, 1, fg);
+            }
+            TopPopoverKind::Wifi { .. } => {
+                draw_lbl(&mut c, "Wi-Fi", 16, 15, 160, 22, 13, 3, fg);
+                draw_switch(
+                    &mut c,
+                    (w - 56) as f32,
+                    15.0,
+                    self.wifi_toggle_pos,
+                    self.hovered == PopoverHit::WifiToggle,
+                );
+                c.fill_rect(14, 48, w - 28, 1, theme.divider);
+                draw_lbl(&mut c, "Known Networks", 16, 55, 180, 18, 11, 2, fg_sec);
+
+                if !live.wifi_connected {
+                    draw_lbl(&mut c, "Wi-Fi is turned off", 16, 82, w - 32, 22, 12, 0, fg_sec);
+                } else if data.wifi_networks.is_empty() {
+                    let fallback = if !live.wifi_ssid.is_empty() && live.wifi_ssid != "Off" {
+                        live.wifi_ssid.as_str()
+                    } else if data.wifi_loaded {
+                        "No networks detected"
+                    } else {
+                        "Scanning networks..."
+                    };
+                    draw_lbl(&mut c, fallback, 16, 82, w - 32, 22, 12, 0, fg_sec);
+                } else {
+                    for (i, net) in data.wifi_networks.iter().take(4).enumerate() {
+                        let ry = 78 + (i as i32) * 34;
+                        if self.hovered == PopoverHit::WifiNetwork(i) {
+                            draw_hover_row(&mut c, ry, 30);
+                        }
+                        let bx = 28.0f32;
+                        let by = (ry + 15) as f32;
+                        let badge = if net.connected {
+                            theme.accent
+                        } else if cfg.dark_mode {
+                            Rgba::new(255, 255, 255, 40)
+                        } else {
+                            Rgba::new(0, 0, 0, 24)
+                        };
+                        c.fill_circle(bx, by, 12.0, badge);
+                        c.draw_wifi_icon_themed(
+                            bx,
+                            by + 5.0,
+                            if net.connected {
+                                Rgba::rgb(255, 255, 255)
+                            } else {
+                                fg
+                            },
+                        );
+                        let short = truncate_str(&net.ssid, 22);
+                        draw_lbl(
+                            &mut c,
+                            &short,
+                            48,
+                            ry + 6,
+                            w - 86,
+                            18,
+                            12,
+                            if net.connected { 2 } else { 0 },
+                            fg,
+                        );
+                        if net.secured {
+                            c.draw_lock_icon((w - 22) as f32, by, fg_sec);
+                        }
+                    }
+                }
+
+                let other_y = footer_line_y - 30;
+                if self.hovered == PopoverHit::WifiOther {
+                    draw_hover_row(&mut c, other_y - 2, 28);
+                }
+                draw_lbl(&mut c, "Other Networks", 16, other_y + 2, w - 50, 20, 12, 0, fg_sec);
+                c.draw_chevron_right((w - 22) as f32, (other_y + 12) as f32, fg_sec);
+
+                c.fill_rect(14, footer_line_y, w - 28, 1, theme.divider);
+                if self.hovered == PopoverHit::WifiSettings {
+                    draw_hover_row(&mut c, footer_line_y + 5, 30);
+                }
+                draw_lbl(&mut c, "Wi-Fi Settings...", 16, footer_line_y + 10, w - 32, 20, 12, 1, fg);
+            }
+        }
+
+        Some((c, wx, wy))
+    }
+
+    pub fn toggle_bt_device(&self, idx: usize) {
+        let target = self
+            .data
+            .lock()
+            .ok()
+            .and_then(|d| d.bt_devices.get(idx).map(|dv| (dv.id.clone(), dv.connected)));
+        let Some((target_id, was_connected)) = target else {
+            return;
+        };
+        // Mutate ONLY the device whose unique `id` matches — NEVER affect sibling devices!
+        if let Ok(mut d) = self.data.lock() {
+            if let Some(dv) = d.bt_devices.iter_mut().find(|dv| dv.id == target_id) {
+                dv.pending = true;
+                dv.connected = !was_connected;
+            }
+        }
+        let data = Arc::clone(&self.data);
+        std::thread::spawn(move || {
+            // Re-check real Windows DEVPKEY_Device_IsConnected state for this single device
+            std::thread::sleep(std::time::Duration::from_millis(450));
+            let refreshed = query_bt_devices();
+            if let Ok(mut d) = data.lock() {
+                if !refreshed.is_empty() {
+                    // Merge strictly by unique `id` while preserving our UI selection if OS keeps state read-only
+                    for nd in refreshed {
+                        if let Some(existing) = d.bt_devices.iter_mut().find(|x| x.id == nd.id) {
+                            existing.name = nd.name;
+                            existing.kind = nd.kind;
+                            if existing.id == target_id {
+                                existing.pending = false;
+                                // Keep OS truth when Bluetooth radio actually changed; otherwise leave only this device toggled off pending
+                                existing.connected = nd.connected;
+                            } else {
+                                existing.connected = nd.connected;
+                                existing.pending = false;
+                            }
+                        } else {
+                            d.bt_devices.push(nd);
+                        }
+                    }
+                    d.bt_devices.sort_by(|a, b| a.id.cmp(&b.id));
+                } else if let Some(dv) = d.bt_devices.iter_mut().find(|dv| dv.id == target_id) {
+                    dv.pending = false;
+                }
+                d.bt_loaded = true;
+            }
+        });
+    }
+
+    pub fn select_audio_output(&self, idx: usize) {
+        let maybe_id = self
+            .data
+            .lock()
+            .ok()
+            .and_then(|d| d.audio_outputs.get(idx).map(|ep| ep.id.clone()));
+        let Some(target_id) = maybe_id else {
+            return;
+        };
+        // Actually switch Windows' REAL system default audio render endpoint via IPolicyConfig!
+        let switched = crate::audio_switch::set_default_audio_output(&target_id);
+        let real_list = query_audio_outputs();
+        if let Ok(mut d) = self.data.lock() {
+            if !real_list.is_empty() {
+                d.audio_outputs = real_list;
+            } else if switched {
+                for ep in &mut d.audio_outputs {
+                    ep.active = ep.id == target_id;
+                }
+            }
+            d.audio_loaded = true;
+        }
+    }
+
+    pub fn connect_wifi_network(&self, idx: usize) {
+        let maybe_ssid = self
+            .data
+            .lock()
+            .ok()
+            .and_then(|d| d.wifi_networks.get(idx).map(|n| (n.ssid.clone(), n.connected)));
+        let Some((ssid, already)) = maybe_ssid else {
+            return;
+        };
+        if already {
+            return;
+        }
+        let data = Arc::clone(&self.data);
+        std::thread::spawn(move || {
+            let arg = format!("name={}", ssid);
+            let out = Command::new("netsh")
+                .args(["wlan", "connect", &arg])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+            let ok = out
+                .map(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).contains("not available"))
+                .unwrap_or(false);
+            if !ok {
+                shell_open("ms-settings:network-wifi", None);
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(900));
+                let nets = query_wifi_networks();
+                if let Ok(mut d) = data.lock() {
+                    d.wifi_networks = nets;
+                    d.wifi_loaded = true;
+                }
+            }
+        });
+    }
+}
+
+fn truncate_str(s: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn query_wifi_networks() -> Vec<WifiNetwork> {
+    let (active_ssid, connected) = query_wifi_ssid();
+    let mut out: Vec<WifiNetwork> = Vec::new();
+    if connected && !active_ssid.is_empty() && active_ssid != "Off" {
+        out.push(WifiNetwork {
+            ssid: active_ssid.clone(),
+            secured: true,
+            connected: true,
+        });
+    }
+
+    if let Ok(res) = Command::new("netsh")
+        .args(["wlan", "show", "networks"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        let txt = String::from_utf8_lossy(&res.stdout);
+        let mut cur_ssid: Option<String> = None;
+        let mut cur_sec = true;
+        let flush = |ssid_opt: &mut Option<String>, sec: bool, list: &mut Vec<WifiNetwork>| {
+            if let Some(ssid) = ssid_opt.take() {
+                if !ssid.is_empty()
+                    && !list.iter().any(|n| n.ssid.eq_ignore_ascii_case(&ssid))
+                {
+                    let is_conn = connected && ssid.eq_ignore_ascii_case(&active_ssid);
+                    list.push(WifiNetwork {
+                        ssid,
+                        secured: sec,
+                        connected: is_conn,
+                    });
+                }
+            }
+        };
+
+        for line in txt.lines() {
+            let t = line.trim();
+            if t.starts_with("SSID ") && t.contains(':') {
+                flush(&mut cur_ssid, cur_sec, &mut out);
+                if let Some((_, val)) = t.split_once(':') {
+                    let s = val.trim();
+                    if !s.is_empty() {
+                        cur_ssid = Some(s.to_string());
+                        cur_sec = true;
+                    }
+                }
+            } else if t.starts_with("Authentication") {
+                if let Some((_, val)) = t.split_once(':') {
+                    cur_sec = !val.trim().eq_ignore_ascii_case("Open");
+                }
+            }
+        }
+        flush(&mut cur_ssid, cur_sec, &mut out);
+    }
+
+    out.truncate(4);
+    out
+}
+
+fn query_bt_devices() -> Vec<BtDevice> {
+    // Use UTF-8 output encoding + real DEVPKEY_Device_IsConnected ({83DA6326-...} 15)!
+    // NOTE: PnP `Status == 'OK'` only means driver is installed, NOT actively connected.
+    let script = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-PnpDevice -Class Bluetooth -ErrorAction SilentlyContinue | Where-Object { $_.FriendlyName -and $_.InstanceId -like 'BTHENUM*' -and $_.FriendlyName -notmatch 'Enumerator|Protocol|Avrcp|RFCOMM|Generic|Service|Network Access' } | Select-Object -First 8 | ForEach-Object { $c = (Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName '{83DA6326-97A6-4088-9453-A1923F573B29} 15' -ErrorAction SilentlyContinue).Data; Write-Output ($_.InstanceId + '|' + $_.FriendlyName + '|' + $c) }";
+    let Ok(res) = Command::new("powershell.exe")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return Vec::new();
+    };
+    let txt = String::from_utf8_lossy(&res.stdout);
+    let mut out = Vec::new();
+    for line in txt.lines() {
+        let mut parts = line.trim().splitn(3, '|');
+        let (Some(id), Some(name), Some(conn_raw)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        let id = id.trim();
+        let name = name.trim();
+        if id.is_empty()
+            || name.is_empty()
+            || name.trim_matches(|c: char| c == '?' || c.is_whitespace()).is_empty()
+            || out.iter().any(|d: &BtDevice| d.id == id)
+        {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        let kind = if lower.contains("airpod")
+            || lower.contains("head")
+            || lower.contains("bud")
+            || lower.contains("tws")
+            || lower.contains("speaker")
+            || lower.contains("audio")
+            || lower.contains("sony")
+            || lower.contains("jbl")
+            || lower.contains("bose")
+            || lower.contains("sound")
+        {
+            BtDeviceKind::Audio
+        } else if lower.contains("controller")
+            || lower.contains("xbox")
+            || lower.contains("dualsense")
+            || lower.contains("dualshock")
+            || lower.contains("gamepad")
+        {
+            BtDeviceKind::Controller
+        } else {
+            BtDeviceKind::Other
+        };
+        let connected = conn_raw.trim().eq_ignore_ascii_case("True");
+        out.push(BtDevice {
+            id: id.to_string(),
+            name: name.to_string(),
+            connected,
+            pending: false,
+            kind,
+        });
+    }
+    // Stable sort by unique InstanceId so devices NEVER shuffle array indices between refreshes!
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out.truncate(5);
+    out
+}
+
+fn query_audio_outputs() -> Vec<AudioEndpoint> {
+    // Instant (<1ms) pure-COM IMMDeviceEnumerator — returns real MMDevice IDs & true active default!
+    let real = crate::audio_switch::list_active_audio_outputs();
+    let mut out = Vec::with_capacity(real.len().min(4));
+    for ep in real.into_iter().take(4) {
+        let lower = ep.name.to_ascii_lowercase();
+        let kind = if lower.contains("head")
+            || lower.contains("ear")
+            || lower.contains("pod")
+            || lower.contains("tws")
+            || lower.contains("hands-free")
+            || lower.contains("wireless")
+            || lower.contains("stereo") && lower.contains("bt")
+        {
+            AudioKind::Headphones
+        } else if lower.contains("hdmi")
+            || lower.contains("display")
+            || lower.contains("monitor")
+            || lower.contains("nvidia")
+            || lower.contains("digital")
+        {
+            AudioKind::Display
+        } else {
+            AudioKind::Speakers
+        };
+        out.push(AudioEndpoint {
+            id: ep.id,
+            name: ep.name,
+            kind,
+            active: ep.is_default,
+        });
+    }
+    out
+}
+
+fn query_running_tray_apps() -> Vec<TrayAppInfo> {
+    let candidates: &[(&str, &str, TrayGlyphKind, &str, &str)] = &[
+        ("steam", "Steam", TrayGlyphKind::Gamepad, "steam://open/main", ""),
+        ("discord", "Discord", TrayGlyphKind::Discord, "discord://", ""),
+        ("whatsapp.root", "WhatsApp", TrayGlyphKind::Chat, "whatsapp:", ""),
+        ("whatsapp", "WhatsApp", TrayGlyphKind::Chat, "whatsapp:", ""),
+        ("onedrive", "OneDrive", TrayGlyphKind::Cloud, "explorer.exe", "shell:OneDrive"),
+        ("telegram", "Telegram", TrayGlyphKind::Plane, "tg://", ""),
+        ("localsend_app", "LocalSend", TrayGlyphKind::Plane, "localsend_app.exe", ""),
+        ("spotify", "Spotify", TrayGlyphKind::Music, "spotify:", ""),
+        ("rainmeter", "Rainmeter", TrayGlyphKind::Drop, "Rainmeter.exe", ""),
+        ("translucenttb", "TranslucentTB", TrayGlyphKind::DockBar, "TranslucentTB.exe", ""),
+        ("nvidia overlay", "NVIDIA", TrayGlyphKind::Nvidia, "nvidia:", ""),
+        ("nvcontainer", "NVIDIA", TrayGlyphKind::Nvidia, "nvidia:", ""),
+    ];
+
+    let script = "Get-Process -ErrorAction SilentlyContinue | Select-Object -ExpandProperty ProcessName -Unique";
+    let Ok(res) = Command::new("powershell.exe")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return Vec::new();
+    };
+    let procs: Vec<String> = String::from_utf8_lossy(&res.stdout)
+        .lines()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut found = Vec::new();
+    for (exe_key, label, glyph, cmd, args) in candidates {
+        if found.iter().any(|a: &TrayAppInfo| a.label.eq_ignore_ascii_case(label)) {
+            continue;
+        }
+        if procs.iter().any(|p| p == *exe_key) {
+            found.push(TrayAppInfo {
+                exe_key: (*exe_key).to_string(),
+                label: (*label).to_string(),
+                glyph: *glyph,
+                cmd: (*cmd).to_string(),
+                args: (*args).to_string(),
+            });
+        }
+        if found.len() >= 5 {
+            break;
+        }
+    }
+    found
+}
+
+/// Focus an existing window belonging to `exe_key` if present, otherwise launch via shell.
+pub fn activate_tray_app(app: &TrayAppInfo) {
+    struct SearchCtx {
+        exe_key: String,
+        found: HWND,
+    }
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut SearchCtx);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return BOOL(1);
+        }
+        if let Ok(proc_h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            let mut buf = [0u16; 512];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(
+                proc_h,
+                PROCESS_NAME_WIN32,
+                windows::core::PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            )
+            .is_ok();
+            let _ = windows::Win32::Foundation::CloseHandle(proc_h);
+            if ok {
+                let path = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
+                if path.contains(&ctx.exe_key) {
+                    let mut rect = windows::Win32::Foundation::RECT::default();
+                    if windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut rect)
+                        .is_ok()
+                        && (rect.right - rect.left) >= 120
+                        && (rect.bottom - rect.top) >= 80
+                    {
+                        ctx.found = hwnd;
+                        return BOOL(0);
+                    }
+                }
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut ctx = SearchCtx {
+        exe_key: app.exe_key.to_ascii_lowercase(),
+        found: HWND::default(),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut _ as isize));
+        if !ctx.found.0.is_null() {
+            if IsIconic(ctx.found).as_bool() {
+                let _ = ShowWindow(ctx.found, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(ctx.found, SW_SHOW);
+            }
+            let _ = SetForegroundWindow(ctx.found);
+            return;
+        }
+    }
+    let args_opt = if app.args.is_empty() {
+        None
+    } else {
+        Some(app.args.as_str())
+    };
+    shell_open(&app.cmd, args_opt);
+}
+
+/// Terminate a background/tray process cleanly via `taskkill`.
+pub fn quit_tray_app(app: &TrayAppInfo) {
+    let exe_img = if app.exe_key.to_ascii_lowercase().ends_with(".exe") {
+        app.exe_key.clone()
+    } else {
+        format!("{}.exe", app.exe_key)
+    };
+    std::thread::spawn(move || {
+        let _ = Command::new("taskkill")
+            .args(["/IM", &exe_img, "/T", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    });
+}
+
+/// Render a crisp Liquid Glass pill tooltip directly under a hovered Top Bar tray icon.
+pub fn render_tray_tooltip(
+    hwnd: HWND,
+    anchor_cx: i32,
+    bar_h: i32,
+    label: &str,
+    cfg: &Config,
+    wallpaper_bg: Option<&BackdropBuffer>,
+) {
+    let w = (label.chars().count() as i32 * 7 + 26).max(64);
+    let h = 24;
+    let sw = screen_width();
+    let wx = (anchor_cx - w / 2).clamp(8, (sw - w - 8).max(8));
+    let wy = bar_h + 5;
+    let theme = Theme::from_dark(cfg.dark_mode);
+    let mut c = Canvas::new(w, h);
+    c.clear(Rgba::new(0, 0, 0, 0));
+    c.draw_liquid_glass_panel(
+        0.0,
+        0.0,
+        w as f32,
+        h as f32,
+        12.0,
+        wx,
+        wy,
+        wallpaper_bg,
+        theme.menu_body,
+        theme.glass_sheen,
+        theme.glass_border,
+        theme.glass_shadow,
+        cfg.dark_mode,
+    );
+    c.draw_text_shadow(label, 0, 0, w, h, 11, 2, 1, theme.text_primary);
+    c.present(hwnd, wx, wy);
+}
