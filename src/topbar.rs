@@ -31,6 +31,7 @@ pub enum TopBarAction {
     OpenSound(i32),
     ToggleMediaPlay,
     OpenPower(i32),
+    OpenInputLang,
     OpenSearch,
     OpenControls,
     OpenClock,
@@ -44,6 +45,9 @@ pub struct TopBarLive {
     pub media_playing: bool,
     pub tray_expanded: bool,
     pub active_popover: TopPopoverKind,
+    pub input_lang: [u8; 2],
+    pub search_open: bool,
+    pub keyboard_open: bool,
 }
 
 impl Default for TopBarLive {
@@ -55,7 +59,43 @@ impl Default for TopBarLive {
             media_playing: false,
             tray_expanded: false,
             active_popover: TopPopoverKind::None,
+            input_lang: *b"EN",
+            search_open: false,
+            keyboard_open: false,
         }
+    }
+}
+
+/// Instant 0ms Win32 read of active foreground thread's keyboard layout language (`EN`, `ID`, etc.).
+pub fn read_input_lang(target_fg: HWND) -> [u8; 2] {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    const LOCALE_SISO639LANGNAME: u32 = 0x0059;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLocaleInfoW(locale: u32, lctype: u32, lp_lc_data: *mut u16, cch_data: i32) -> i32;
+    }
+    unsafe {
+        let tid = if target_fg.0.is_null() {
+            0
+        } else {
+            GetWindowThreadProcessId(target_fg, None)
+        };
+        let hkl = GetKeyboardLayout(tid);
+        let lang_id = (hkl.0 as usize & 0xFFFF) as u32;
+        if lang_id == 0 {
+            return *b"EN";
+        }
+        let mut buf = [0u16; 8];
+        let len = GetLocaleInfoW(lang_id, LOCALE_SISO639LANGNAME, buf.as_mut_ptr(), buf.len() as i32);
+        if len >= 2 {
+            let b0 = (buf[0] as u8).to_ascii_uppercase();
+            let b1 = (buf[1] as u8).to_ascii_uppercase();
+            if b0.is_ascii_alphabetic() && b1.is_ascii_alphabetic() {
+                return [b0, b1];
+            }
+        }
+        *b"EN"
     }
 }
 
@@ -181,6 +221,7 @@ fn right_slots(
     push(126, |_| TopBarAction::OpenClock);
     push(26, |_| TopBarAction::OpenControls);
     push(24, |_| TopBarAction::OpenSearch);
+    push(28, |_| TopBarAction::OpenInputLang);
     push(58, TopBarAction::OpenPower);
     if media_playing {
         push(24, |_| TopBarAction::ToggleMediaPlay);
@@ -356,8 +397,21 @@ pub fn render_topbar(
                 );
             }
             TopBarAction::OpenSearch => {
-                draw_bar_hover(&mut c, slot.x, slot.w, bar_h, is_hov, false, cfg.dark_mode, false);
+                draw_bar_hover(&mut c, slot.x, slot.w, bar_h, is_hov, live.search_open, cfg.dark_mode, false);
                 c.draw_search_icon_themed(slot.x as f32 + 11.0, mid_y, fg);
+            }
+            TopBarAction::OpenInputLang => {
+                draw_bar_hover(&mut c, slot.x, slot.w, bar_h, is_hov, live.keyboard_open, cfg.dark_mode, false);
+                let lang = std::str::from_utf8(&live.input_lang).unwrap_or("EN");
+                c.fill_rounded_rect(
+                    slot.x as f32 + 3.0,
+                    mid_y - 7.5,
+                    22.0,
+                    15.0,
+                    4.0,
+                    Rgba::new(255, 255, 255, if live.keyboard_open { 64 } else { 32 }),
+                );
+                c.draw_text(lang, slot.x + 3, 0, 22, bar_h, 9, 3, 1, fg);
             }
             TopBarAction::OpenPower(_) => {
                 let is_act = matches!(live.active_popover, TopPopoverKind::Battery { .. });

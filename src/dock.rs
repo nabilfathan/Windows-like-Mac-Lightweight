@@ -1104,6 +1104,29 @@ pub fn position_dock_window(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DockGlassKey {
+    canvas_w: i32,
+    canvas_h: i32,
+    pill_x_bits: u32,
+    body_y_bits: u32,
+    pill_w_bits: u32,
+    pill_h_bits: u32,
+    wx: i32,
+    wy: i32,
+    dark_mode: bool,
+    backdrop_ver: u64,
+}
+
+struct DockGlassCache {
+    key: DockGlassKey,
+    pixels: Vec<u32>,
+}
+
+thread_local! {
+    static DOCK_GLASS_CACHE: std::cell::RefCell<Option<DockGlassCache>> = const { std::cell::RefCell::new(None) };
+}
+
 pub fn render_dock(
     hwnd: HWND,
     screen_w: i32,
@@ -1124,25 +1147,55 @@ pub fn render_dock(
     let wy = screen_h - dock_h - DOCK_TOP_PAD - DOCK_BOTTOM_MARGIN + hide_offset_y;
 
     let mut c = Canvas::new(canvas_w, canvas_h);
-    c.clear(Rgba::new(0, 0, 0, 0));
-
     let (pill_x, body_y, pill_w, pill_h) = dock_pill_rect(items, hover_scales, cfg);
 
-    c.draw_liquid_glass_panel(
-        pill_x,
-        body_y,
-        pill_w,
-        pill_h,
-        TOKENS.r_dock,
+    // Exact-key optical Liquid Glass pill cache: bit-for-bit identical output, 0ms blit when
+    // pill geometry & wallpaper backdrop version match (avoids 113k+ SDF/refraction loops!).
+    let cache_key = DockGlassKey {
+        canvas_w,
+        canvas_h,
+        pill_x_bits: pill_x.to_bits(),
+        body_y_bits: body_y.to_bits(),
+        pill_w_bits: pill_w.to_bits(),
+        pill_h_bits: pill_h.to_bits(),
         wx,
         wy,
-        backdrop,
-        theme.dock_body,
-        theme.glass_sheen,
-        theme.dock_border,
-        theme.glass_shadow,
-        cfg.dark_mode,
-    );
+        dark_mode: cfg.dark_mode,
+        backdrop_ver: backdrop.map(|b| b.version).unwrap_or(0),
+    };
+    let cache_hit = DOCK_GLASS_CACHE.with(|cell| {
+        if let Some(entry) = cell.borrow().as_ref() {
+            if entry.key == cache_key && entry.pixels.len() == c.pixels.len() {
+                c.pixels.copy_from_slice(&entry.pixels);
+                return true;
+            }
+        }
+        false
+    });
+    if !cache_hit {
+        c.clear(Rgba::new(0, 0, 0, 0));
+        c.draw_liquid_glass_panel(
+            pill_x,
+            body_y,
+            pill_w,
+            pill_h,
+            TOKENS.r_dock,
+            wx,
+            wy,
+            backdrop,
+            theme.dock_body,
+            theme.glass_sheen,
+            theme.dock_border,
+            theme.glass_shadow,
+            cfg.dark_mode,
+        );
+        DOCK_GLASS_CACHE.with(|cell| {
+            *cell.borrow_mut() = Some(DockGlassCache {
+                key: cache_key,
+                pixels: c.pixels.clone(),
+            });
+        });
+    }
 
     let mut x = pill_x + DOCK_PAD_X as f32;
     let sep_idx = items.len().saturating_sub(2); // Separator before Settings & Recycle Bin

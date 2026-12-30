@@ -132,7 +132,9 @@ pub enum MenuCommand {
     DockOpen,
     DockNewInstance,
     DockPinToggle,
+    DockShowInExplorer,
     DockCloseWin,
+    ToggleKeyboard,
     TrayOpenApp,
     TrayOpenWinTray,
     TrayQuitApp,
@@ -158,6 +160,7 @@ pub enum GlassOverlayKind {
         y: i32,
         w: i32,
         h: i32,
+        pointer_x: Option<f32>,
         entries: Vec<GlassMenuEntry>,
         hovered: i32,
     },
@@ -185,7 +188,7 @@ struct GlassBaseCache {
     y: i32,
     dark_mode: bool,
     tint_bits: u32,
-    backdrop_ptr: usize,
+    backdrop_ver: u64,
     canvas: Canvas,
 }
 
@@ -354,6 +357,9 @@ impl GlassOverlayState {
             }
             h += 28;
         }
+        if anchor_bottom {
+            h += 9;
+        }
         let sw = screen_width();
         let sh = screen_height();
         let x = desired_x.clamp(8, (sw - w - 8).max(8));
@@ -363,11 +369,17 @@ impl GlassOverlayState {
             desired_y
         };
         let y = raw_y.clamp(8, (sh - h - 8).max(8));
+        let pointer_x = if anchor_bottom {
+            Some(((desired_x + 100 - x) as f32).clamp(24.0, (w - 24) as f32))
+        } else {
+            None
+        };
         self.kind = GlassOverlayKind::PopupMenu {
             x,
             y,
             w,
             h,
+            pointer_x,
             entries,
             hovered: -1,
         };
@@ -446,19 +458,21 @@ impl GlassOverlayState {
             y,
             w,
             h,
+            pointer_x,
             entries,
             hovered,
         } = &self.kind
         else {
             return None;
         };
+        let panel_h = if pointer_x.is_some() { *h - 9 } else { *h };
         let mut c = Canvas::new(*w, *h);
         c.clear(Rgba::new(0, 0, 0, 0));
         c.draw_liquid_glass_panel(
             2.0,
             2.0,
             (*w - 4) as f32,
-            (*h - 4) as f32,
+            (panel_h - 4) as f32,
             TOKENS.r_menu,
             *x,
             *y,
@@ -469,6 +483,10 @@ impl GlassOverlayState {
             theme.glass_shadow,
             cfg.dark_mode,
         );
+        if let Some(px) = pointer_x {
+            let py0 = (panel_h - 3) as f32;
+            c.fill_triangle(*px - 8.0, py0, *px + 8.0, py0, *px, py0 + 9.0, theme.menu_body);
+        }
         let mut cy = 7;
         for (idx, e) in entries.iter().enumerate() {
             if e.separator_before {
@@ -582,7 +600,7 @@ impl GlassOverlayState {
 
                 // Reuse cached optical Liquid Glass sheet so toggles, hover & fade run at 120 FPS (<0.2ms)!
                 let tint_bits = cfg.glass_tint.to_bits();
-                let bg_ptr = backdrop.map(|b| b as *const BackdropBuffer as usize).unwrap_or(0);
+                let bg_ver = backdrop.map(|b| b.version).unwrap_or(0);
                 let mut cache_ref = self.base_cache.borrow_mut();
                 let need_rebuild = !matches!(
                     cache_ref.as_ref(),
@@ -591,7 +609,7 @@ impl GlassOverlayState {
                             && bc.y == *y
                             && bc.dark_mode == cfg.dark_mode
                             && bc.tint_bits == tint_bits
-                            && bc.backdrop_ptr == bg_ptr
+                            && bc.backdrop_ver == bg_ver
                 );
                 if need_rebuild {
                     let mut base = Canvas::new(SETTINGS_W, SETTINGS_H);
@@ -644,7 +662,7 @@ impl GlassOverlayState {
                         y: *y,
                         dark_mode: cfg.dark_mode,
                         tint_bits,
-                        backdrop_ptr: bg_ptr,
+                        backdrop_ver: bg_ver,
                         canvas: base,
                     });
                 }
@@ -1593,6 +1611,7 @@ pub fn build_apple_menu(cfg: &Config) -> Vec<GlassMenuEntry> {
         entry("Desktop & Dock...", "", false, false, false, MenuCommand::OpenSettingsTab(SettingsTab::DesktopDock)),
         entry("Windows Settings...", "", false, true, false, MenuCommand::OpenWindowsSettings),
         entry("Control Center", "", false, false, false, MenuCommand::OpenControlCenter),
+        entry("On-Screen Keyboard", "", false, false, false, MenuCommand::ToggleKeyboard),
         entry("Aya Dynamic Notch", "", cfg.notch_enabled, true, false, MenuCommand::ToggleKeyCmd(ToggleKey::Notch)),
         entry("Floating Dock", "", cfg.dock_enabled, false, false, MenuCommand::ToggleKeyCmd(ToggleKey::Dock)),
         entry("Traffic Lights", "Alt+Shift+T", cfg.traffic_lights_enabled, false, false, MenuCommand::ToggleKeyCmd(ToggleKey::TrafficLights)),
@@ -1870,6 +1889,10 @@ pub fn build_dock_menu(
             MenuCommand::DockPinToggle,
         ));
     }
+    if has_cmd {
+        v.push(entry("Show in Explorer", "", false, false, false, MenuCommand::DockShowInExplorer));
+    }
+    v.push(entry("On-Screen Keyboard", "", false, true, false, MenuCommand::ToggleKeyboard));
     if has_hwnd {
         v.push(entry("Close Window", "", false, true, true, MenuCommand::DockCloseWin));
     }

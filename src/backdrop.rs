@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
     SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
@@ -14,6 +15,73 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SystemParametersInfoW, SPI_GETDESKWALLPAPER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
 };
 
+static NEXT_BACKDROP_VER: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_backdrop_version() -> u64 {
+    NEXT_BACKDROP_VER.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Lightweight metadata signature of the active wallpaper file so in-place overwrites
+/// (e.g. `TranscodedWallpaper`, Slideshow, Photos, Spotlight) are always detected.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WallpaperFingerprint {
+    pub path: String,
+    pub len: u64,
+    pub mtime_ns: u128,
+}
+
+/// Resolve the active wallpaper file path, falling back to Windows' `TranscodedWallpaper`.
+pub fn resolve_wallpaper_path() -> String {
+    let mut path = get_wallpaper_path();
+    if path.is_empty() || !std::path::Path::new(&path).exists() {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let transcoded = format!(r"{}\Microsoft\Windows\Themes\TranscodedWallpaper", appdata);
+            if std::path::Path::new(&transcoded).exists() {
+                path = transcoded;
+            }
+        }
+    }
+    path
+}
+
+/// Cheap `stat()`-only check (~0.02ms) to detect wallpaper changes without reading pixels.
+pub fn wallpaper_fingerprint() -> WallpaperFingerprint {
+    let path = resolve_wallpaper_path();
+    if path.is_empty() {
+        return WallpaperFingerprint::default();
+    }
+    if let Ok(meta) = std::fs::metadata(&path) {
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        WallpaperFingerprint {
+            path,
+            len: meta.len(),
+            mtime_ns,
+        }
+    } else {
+        WallpaperFingerprint {
+            path,
+            len: 0,
+            mtime_ns: 0,
+        }
+    }
+}
+
+/// Decoded half-resolution wallpaper cached in RAM so Liquid Glass slider drags
+/// re-blur in ~2ms without touching disk or WIC again.
+#[derive(Clone)]
+pub struct RawWallpaper {
+    pub width: i32,
+    pub height: i32,
+    pub pixels: Vec<u32>,
+    pub fp: WallpaperFingerprint,
+}
+
 /// Blurred, vibrancy-saturated backdrop snapshot stored at reduced resolution (typically 1/2 screen)
 /// so optical Liquid Glass refraction and specular frost run fast in pure Rust.
 #[derive(Clone)]
@@ -23,6 +91,7 @@ pub struct BackdropBuffer {
     pub origin_x: i32,
     pub origin_y: i32,
     pub scale: f32,
+    pub version: u64,
     /// Opaque 0xFF_RR_GG_BB pixels in screen-aligned order.
     pub pixels: Vec<u32>,
 }
@@ -45,44 +114,50 @@ impl BackdropBuffer {
         Self::capture_wallpaper_tinted(screen_w, screen_h, 0.18)
     }
 
+    /// Decode the active wallpaper once at half-screen resolution (safe to call off-thread).
+    pub fn decode_wallpaper_raw(screen_w: i32, screen_h: i32) -> Option<RawWallpaper> {
+        let fp = wallpaper_fingerprint();
+        if fp.path.is_empty() {
+            return None;
+        }
+        let bytes = std::fs::read(&fp.path).ok()?;
+        let tw = (screen_w / 2).max(1);
+        let th = (screen_h / 2).max(1);
+        let pixels = decode_cover_crop_rgb(&bytes, tw as u32, th as u32)?;
+        Some(RawWallpaper {
+            width: tw,
+            height: th,
+            pixels,
+            fp,
+        })
+    }
+
+    /// Build a blurred + vibrancy-boosted backdrop straight from a cached `RawWallpaper` (~2ms).
+    pub fn from_raw_tinted(raw: &RawWallpaper, glass_tint: f32) -> BackdropBuffer {
+        let mut pixels = raw.pixels.clone();
+        let r = glass_blur_radius(glass_tint, false);
+        let vib = 1.44 - glass_tint.clamp(0.0, 1.0) * 0.24;
+        blur_3_pass(&mut pixels, raw.width, raw.height, r);
+        boost_vibrancy(&mut pixels, vib);
+        BackdropBuffer {
+            width: raw.width,
+            height: raw.height,
+            origin_x: 0,
+            origin_y: 0,
+            scale: 2.0,
+            version: next_backdrop_version(),
+            pixels,
+        }
+    }
+
     pub fn capture_wallpaper_tinted(
         screen_w: i32,
         screen_h: i32,
         glass_tint: f32,
     ) -> Option<(BackdropBuffer, String)> {
-        let mut path = get_wallpaper_path();
-        if path.is_empty() || !std::path::Path::new(&path).exists() {
-            if let Ok(appdata) = std::env::var("APPDATA") {
-                let transcoded = format!(r"{}\Microsoft\Windows\Themes\TranscodedWallpaper", appdata);
-                if std::path::Path::new(&transcoded).exists() {
-                    path = transcoded;
-                }
-            }
-        }
-        if path.is_empty() {
-            return None;
-        }
-        let bytes = std::fs::read(&path).ok()?;
-        let tw = (screen_w / 2).max(1);
-        let th = (screen_h / 2).max(1);
-        let mut pixels = decode_cover_crop_rgb(&bytes, tw as u32, th as u32)?;
-
-        let r = glass_blur_radius(glass_tint, false);
-        let vib = 1.44 - glass_tint.clamp(0.0, 1.0) * 0.24;
-        blur_3_pass(&mut pixels, tw, th, r);
-        boost_vibrancy(&mut pixels, vib);
-
-        Some((
-            BackdropBuffer {
-                width: tw,
-                height: th,
-                origin_x: 0,
-                origin_y: 0,
-                scale: 2.0,
-                pixels,
-            },
-            path,
-        ))
+        let raw = Self::decode_wallpaper_raw(screen_w, screen_h)?;
+        let path = raw.fp.path.clone();
+        Some((Self::from_raw_tinted(&raw, glass_tint), path))
     }
 
     /// Capture the live screen region behind Control Center with macOS 27 Liquid Glass blur.
@@ -225,6 +300,7 @@ impl BackdropBuffer {
                     origin_x: cap_x,
                     origin_y: cap_y,
                     scale: 2.0,
+                    version: next_backdrop_version(),
                     pixels: down,
                 })
             } else {

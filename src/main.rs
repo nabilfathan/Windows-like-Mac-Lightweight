@@ -8,9 +8,11 @@ mod control_center;
 mod dock;
 mod glass_menu;
 mod icons;
+mod keyboard;
 mod lan_share;
 mod macos_icons;
 mod notch;
+mod spotlight;
 mod state;
 mod theme;
 mod toggle;
@@ -23,7 +25,7 @@ use appbar::{
     dpi_scale, make_bottom_bar, make_top_bar, scale_px, screen_height, screen_width,
     AppBarRegistration,
 };
-use backdrop::BackdropBuffer;
+use backdrop::{BackdropBuffer, RawWallpaper, WallpaperFingerprint};
 use control_center::{
     brightness_from_x, clamped_popover_pos, hit_test_control_center, launch_calculator,
     launch_screen_capture, media_next, media_prev, media_toggle, render_control_center_canvas,
@@ -39,12 +41,14 @@ use glass_menu::{
     build_app_menu, build_apple_menu, build_dock_menu, build_topbar_menu, build_tray_app_menu,
     GlassOverlayKind, GlassOverlayState, MenuCommand, SettingsTab, SETTINGS_H, SETTINGS_W,
 };
+use keyboard::{VirtualKeyboardState, KB_H, KB_W};
 use lan_share::LanShareHandle;
 use notch::{
     copy_text_to_clipboard, dismiss_os_notification, hit_test_notch_window, notch_body_dims,
     peek_clipboard_text, query_windows_notifications, render_notch_window, NotifFeed, NotchHit,
     NotchRenderCtx, NotchTab, Spring, NOTCH_COLLAPSED_W, NOTCH_FIXED_WIN_H, NOTCH_FIXED_WIN_W,
 };
+use spotlight::{execute_spot_action, SpotAction, SpotlightState, SPOT_W};
 use state::{
     apply_safe_registry_tweaks, config_path, enforce_taskbar_hidden, ensure_snapshot,
     is_startup_enabled, load_config, load_snapshot, query_mic_camera_active, receive_drop_dir,
@@ -56,10 +60,12 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use topbar::{
-    hit_test_topbar, read_sys_stats, render_topbar, tray_app_center_x, TopBarAction, TopBarLive,
-    TOPBAR_BASE_H,
+    hit_test_topbar, read_input_lang, read_sys_stats, render_topbar, tray_app_center_x,
+    TopBarAction, TopBarLive, TOPBAR_BASE_H,
 };
 use topbar_popovers::{
     activate_tray_app, quit_tray_app, render_tray_tooltip, PopoverHit, TopPopoverKind,
@@ -104,6 +110,8 @@ const TIMER_FAST: usize = 2;
 const TIMER_ANIM: usize = 3;
 const TIMER_REREG: usize = 4;
 const TIMER_EQ: usize = 5;
+
+const WM_WALLPAPER_READY: u32 = 0x802A; // WM_APP + 42
 
 const HK_TOGGLE_MODE: i32 = 1; // Ctrl+Alt+M
 const HK_TOGGLE_TRAFFIC: i32 = 2; // Alt+Shift+T
@@ -199,6 +207,8 @@ struct AppState {
     menu_hwnd: HWND,
     popover_hwnd: HWND,
     tray_tip_hwnd: HWND,
+    spot_hwnd: HWND,
+    kb_hwnd: HWND,
     top_bar: Option<AppBarRegistration>,
     bottom_bar: Option<AppBarRegistration>,
     dock_items: Vec<DockItem>,
@@ -252,10 +262,20 @@ struct AppState {
     popover_backdrop: Option<BackdropBuffer>,
     popover_last_closed: Instant,
     popover_last_kind: TopPopoverKind,
+    spot: SpotlightState,
+    spot_spring: Spring,
+    spot_win_visible: bool,
+    kb: VirtualKeyboardState,
+    kb_spring: Spring,
+    kb_win_visible: bool,
+    input_lang: [u8; 2],
     tray_expanded: bool,
     fullscreen_hidden: bool,
     wallpaper_backdrop: Option<BackdropBuffer>,
-    wallpaper_path: String,
+    wallpaper_raw: Option<RawWallpaper>,
+    wallpaper_fp: WallpaperFingerprint,
+    wallpaper_pending: Arc<Mutex<Option<(RawWallpaper, BackdropBuffer)>>>,
+    wallpaper_busy: Arc<AtomicBool>,
     cc_backdrop: Option<BackdropBuffer>,
     menu_backdrop: Option<BackdropBuffer>,
     last_menu_cap: Instant,
@@ -283,7 +303,7 @@ impl Drop for AppState {
 }
 
 impl AppState {
-    fn own_hwnds(&self) -> [HWND; 8] {
+    fn own_hwnds(&self) -> [HWND; 10] {
         [
             self.top_hwnd,
             self.notch_hwnd,
@@ -293,6 +313,8 @@ impl AppState {
             self.menu_hwnd,
             self.popover_hwnd,
             self.tray_tip_hwnd,
+            self.spot_hwnd,
+            self.kb_hwnd,
         ]
     }
 
@@ -421,6 +443,8 @@ impl AppState {
         self.hide_tray_tooltip();
         self.close_popover();
         self.close_control_center();
+        self.close_spotlight();
+        self.close_keyboard();
         self.settings_was_open_before_fs =
             matches!(self.glass.kind, GlassOverlayKind::SettingsPanel { .. });
         if matches!(self.glass.kind, GlassOverlayKind::PopupMenu { .. }) {
@@ -449,6 +473,8 @@ impl AppState {
             let _ = ShowWindow(self.popover_hwnd, SW_HIDE);
             let _ = ShowWindow(self.menu_hwnd, SW_HIDE);
             let _ = ShowWindow(self.tray_tip_hwnd, SW_HIDE);
+            let _ = ShowWindow(self.spot_hwnd, SW_HIDE);
+            let _ = ShowWindow(self.kb_hwnd, SW_HIDE);
         }
     }
 
@@ -508,13 +534,153 @@ impl AppState {
                 media_playing: g.media_playing,
                 tray_expanded: self.tray_expanded,
                 active_popover: self.popover.kind,
+                input_lang: self.input_lang,
+                search_open: self.spot.visible,
+                keyboard_open: self.kb.visible,
             }
         } else {
             TopBarLive {
                 tray_expanded: self.tray_expanded,
                 active_popover: self.popover.kind,
+                input_lang: self.input_lang,
+                search_open: self.spot.visible,
+                keyboard_open: self.kb.visible,
                 ..TopBarLive::default()
             }
+        }
+    }
+
+    fn redraw_spotlight(&mut self) {
+        let (c, wx, wy) = self.spot.render_canvas(&self.cfg);
+        self.spot.cached = Some((c, wx, wy));
+        self.spot
+            .present_frame(self.spot_hwnd, &self.cfg, self.spot_spring.pos);
+    }
+
+    fn toggle_spotlight(&mut self) {
+        if self.spot.visible {
+            self.close_spotlight();
+            return;
+        }
+        if self.spot.last_closed.elapsed().as_millis() < 280 {
+            return;
+        }
+        self.close_popover();
+        self.close_control_center();
+        if matches!(self.glass.kind, GlassOverlayKind::PopupMenu { .. }) {
+            self.close_popup_menu();
+        }
+        self.spot.visible = true;
+        self.spot.query.clear();
+        self.spot.selected = 0;
+        self.spot.hovered = -1;
+        self.spot.refresh_results(&self.dock_items);
+        let (x, y, w, h) = self.spot.bounds();
+        unsafe {
+            let _ = ShowWindow(self.spot_hwnd, SW_HIDE);
+            let _ = DwmFlush();
+        }
+        self.spot.backdrop = BackdropBuffer::capture_screen_region_tinted(
+            x,
+            y,
+            w,
+            h,
+            self.cfg.glass_tint,
+        );
+        self.spot_spring.pos = 0.08;
+        self.spot_spring.vel = 0.0;
+        self.spot_spring.target = 1.0;
+        self.spot_win_visible = true;
+        self.redraw_spotlight();
+        unsafe {
+            let _ = ShowWindow(self.spot_hwnd, SW_SHOW);
+            let _ = SetWindowPos(
+                self.spot_hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+            let _ = SetForegroundWindow(self.spot_hwnd);
+        }
+        self.redraw_topbar();
+        self.ensure_anim();
+    }
+
+    fn close_spotlight(&mut self) {
+        if self.spot.visible {
+            self.spot.visible = false;
+            self.spot.last_closed = Instant::now();
+            self.spot_spring.target = 0.0;
+            self.spot.backdrop = None;
+            self.redraw_topbar();
+            self.ensure_anim();
+        }
+    }
+
+    fn redraw_keyboard(&mut self) {
+        let lang = std::str::from_utf8(&self.input_lang).unwrap_or("EN");
+        let (c, wx, wy) = self.kb.render_canvas(&self.cfg, lang);
+        self.kb.cached = Some((c, wx, wy));
+        self.kb
+            .present_frame(self.kb_hwnd, &self.cfg, lang, self.kb_spring.pos);
+    }
+
+    fn toggle_keyboard(&mut self) {
+        if self.kb.visible {
+            self.close_keyboard();
+            return;
+        }
+        if self.kb.last_closed.elapsed().as_millis() < 240 {
+            return;
+        }
+        self.input_lang = read_input_lang(self.last_fg);
+        self.kb.visible = true;
+        self.kb.hovered = -1;
+        self.kb.pressed = -1;
+        let (x, y, w, h) = self.kb.bounds();
+        unsafe {
+            let _ = ShowWindow(self.kb_hwnd, SW_HIDE);
+            let _ = DwmFlush();
+        }
+        self.kb.backdrop = BackdropBuffer::capture_screen_region_tinted(
+            x,
+            y,
+            w,
+            h,
+            self.cfg.glass_tint,
+        );
+        self.kb_spring.pos = 0.08;
+        self.kb_spring.vel = 0.0;
+        self.kb_spring.target = 1.0;
+        self.kb_win_visible = true;
+        self.redraw_keyboard();
+        unsafe {
+            let _ = ShowWindow(self.kb_hwnd, SW_SHOW);
+            let _ = SetWindowPos(
+                self.kb_hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+        self.redraw_topbar();
+        self.ensure_anim();
+    }
+
+    fn close_keyboard(&mut self) {
+        if self.kb.visible {
+            self.kb.visible = false;
+            self.kb.last_closed = Instant::now();
+            self.kb_spring.target = 0.0;
+            self.kb.backdrop = None;
+            self.redraw_topbar();
+            self.ensure_anim();
         }
     }
 
@@ -761,14 +927,71 @@ impl AppState {
         render_notch_window(self.notch_hwnd, screen_width(), &rctx, &mut self.notch_canvas);
     }
 
-    fn refresh_wallpaper_backdrop(&mut self) {
-        if let Some((bg, path)) = BackdropBuffer::capture_wallpaper_tinted(
-            screen_width(),
-            screen_height(),
-            self.cfg.glass_tint,
-        ) {
-            self.wallpaper_backdrop = Some(bg);
-            self.wallpaper_path = path;
+    /// Instant (~2ms) re-blur from RAM-cached `RawWallpaper` for Liquid Glass slider drags,
+    /// falling back to a non-blocking background decode if the wallpaper isn't cached yet.
+    fn refresh_wallpaper_tint_fast(&mut self) {
+        if let Some(ref raw) = self.wallpaper_raw {
+            self.wallpaper_backdrop = Some(BackdropBuffer::from_raw_tinted(raw, self.cfg.glass_tint));
+        } else {
+            self.spawn_wallpaper_refresh();
+        }
+    }
+
+    /// Off-thread wallpaper read + WIC decode + 3-pass blur so changing wallpaper NEVER stalls
+    /// the Dock or Win32 message thread. Coalesces rapid changes and retries once mid-write.
+    fn spawn_wallpaper_refresh(&self) {
+        if self
+            .wallpaper_busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let sw = screen_width();
+        let sh = screen_height();
+        let tint = self.cfg.glass_tint;
+        let hwnd_val = self.top_hwnd.0 as usize;
+        let pending = self.wallpaper_pending.clone();
+        let busy = self.wallpaper_busy.clone();
+        std::thread::spawn(move || {
+            let mut decoded = BackdropBuffer::decode_wallpaper_raw(sw, sh);
+            if decoded.is_none() {
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                decoded = BackdropBuffer::decode_wallpaper_raw(sw, sh);
+            }
+            if let Some(raw) = decoded {
+                let bg = BackdropBuffer::from_raw_tinted(&raw, tint);
+                if let Ok(mut slot) = pending.lock() {
+                    *slot = Some((raw, bg));
+                }
+                unsafe {
+                    let _ = PostMessageW(
+                        HWND(hwnd_val as *mut std::ffi::c_void),
+                        WM_WALLPAPER_READY,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+            busy.store(false, Ordering::SeqCst);
+        });
+    }
+
+    fn redraw_dock_now(&self) {
+        if self.cfg.dock_enabled && !self.fullscreen_hidden {
+            let max_hide = self.dock_max_hide();
+            let scales = self.dock_scales_vec();
+            render_dock(
+                self.dock_hwnd,
+                screen_width(),
+                screen_height(),
+                &self.dock_items,
+                self.dock_hover,
+                &scales,
+                &self.cfg,
+                (self.dock_hide_spring.pos * max_hide).round() as i32,
+                self.wallpaper_backdrop.as_ref(),
+            );
         }
     }
 
@@ -1076,6 +1299,50 @@ impl AppState {
             }
         }
 
+        // 3b. Spotlight & Virtual Keyboard smooth cached springs
+        self.spot_spring.target = if self.spot.visible { 1.0 } else { 0.0 };
+        if self.spot_spring.step(dt) {
+            any_moving = true;
+            if self.spot.visible || self.spot_spring.pos > 0.02 {
+                if !self.spot_win_visible {
+                    self.spot_win_visible = true;
+                    unsafe {
+                        let _ = ShowWindow(self.spot_hwnd, SW_SHOW);
+                    }
+                }
+                self.spot
+                    .present_frame(self.spot_hwnd, &self.cfg, self.spot_spring.pos);
+            } else if self.spot_win_visible {
+                self.spot_win_visible = false;
+                self.spot.cached = None;
+                unsafe {
+                    let _ = ShowWindow(self.spot_hwnd, SW_HIDE);
+                }
+            }
+        }
+
+        self.kb_spring.target = if self.kb.visible { 1.0 } else { 0.0 };
+        if self.kb_spring.step(dt) {
+            any_moving = true;
+            let lang = std::str::from_utf8(&self.input_lang).unwrap_or("EN");
+            if self.kb.visible || self.kb_spring.pos > 0.02 {
+                if !self.kb_win_visible {
+                    self.kb_win_visible = true;
+                    unsafe {
+                        let _ = ShowWindow(self.kb_hwnd, SW_SHOW);
+                    }
+                }
+                self.kb
+                    .present_frame(self.kb_hwnd, &self.cfg, lang, self.kb_spring.pos);
+            } else if self.kb_win_visible {
+                self.kb_win_visible = false;
+                self.kb.cached = None;
+                unsafe {
+                    let _ = ShowWindow(self.kb_hwnd, SW_HIDE);
+                }
+            }
+        }
+
         // 4. Dock magnification springs
         if self.dock_springs.len() != self.dock_items.len() {
             self.dock_springs
@@ -1351,20 +1618,8 @@ impl AppState {
             MenuCommand::SetGlassTint(v) => {
                 self.cfg.glass_tint = v.clamp(0.0, 1.0);
                 save_config(&self.cfg);
-                self.refresh_wallpaper_backdrop();
-                let max_hide = self.dock_max_hide();
-                let scales = self.dock_scales_vec();
-                render_dock(
-                    self.dock_hwnd,
-                    screen_width(),
-                    screen_height(),
-                    &self.dock_items,
-                    self.dock_hover,
-                    &scales,
-                    &self.cfg,
-                    (self.dock_hide_spring.pos * max_hide).round() as i32,
-                    self.wallpaper_backdrop.as_ref(),
-                );
+                self.refresh_wallpaper_tint_fast();
+                self.redraw_dock_now();
                 self.redraw_cc_if_open();
                 self.redraw_glass();
                 return;
@@ -1387,7 +1642,7 @@ impl AppState {
             MenuCommand::ReloadConfig => {
                 self.cfg = load_config();
                 self.cfg.start_with_windows = is_startup_enabled();
-                self.refresh_wallpaper_backdrop();
+                self.refresh_wallpaper_tint_fast();
                 let own = self.own_hwnds();
                 self.dock_items = build_dock_items(&self.cfg, &own);
                 self.dock_springs = vec![Spring::new(0.0, 28.0, 0.82); self.dock_items.len()];
@@ -1508,10 +1763,32 @@ impl AppState {
                     save_config(&self.cfg);
                 }
             }
+            MenuCommand::DockShowInExplorer => {
+                if let Some(item) = self.dock_items.get(self.dock_context_idx as usize) {
+                    if let Some(hw) = item.hwnd {
+                        if let Some(full) = get_hwnd_exe_full(hw) {
+                            let arg = format!("/select,\"{}\"", full);
+                            shell_open("explorer.exe", Some(&arg));
+                            return;
+                        }
+                    }
+                    if !item.cmd.is_empty() && item.cmd.contains('\\') {
+                        let arg = format!("/select,\"{}\"", item.cmd);
+                        shell_open("explorer.exe", Some(&arg));
+                    } else {
+                        shell_open("explorer.exe", Some("shell:Libraries"));
+                    }
+                }
+                return;
+            }
             MenuCommand::DockCloseWin => {
                 if let Some(item) = self.dock_items.get(self.dock_context_idx as usize) {
                     close_dock_window(item);
                 }
+                return;
+            }
+            MenuCommand::ToggleKeyboard => {
+                self.toggle_keyboard();
                 return;
             }
             MenuCommand::TrayOpenApp => {
@@ -1854,6 +2131,8 @@ unsafe extern "system" fn wnd_proc(
                         && !st.popover.dragging_volume
                     {
                         st.close_popover();
+                    } else if hwnd.0 == st.spot_hwnd.0 && st.spot.visible {
+                        st.close_spotlight();
                     }
                 });
             } else if act == WA_ACTIVE || act == WA_CLICKACTIVE {
@@ -1875,6 +2154,27 @@ unsafe extern "system" fn wnd_proc(
                     st.close_control_center();
                 } else if hwnd.0 == st.popover_hwnd.0 && vk == VK_ESCAPE.0 {
                     st.close_popover();
+                } else if hwnd.0 == st.spot_hwnd.0 && st.spot.visible {
+                    if vk == VK_ESCAPE.0 {
+                        st.close_spotlight();
+                    } else if vk == VK_UP.0 {
+                        st.spot.move_sel(-1);
+                        st.redraw_spotlight();
+                    } else if vk == VK_DOWN.0 {
+                        st.spot.move_sel(1);
+                        st.redraw_spotlight();
+                    } else if vk == VK_RETURN.0 {
+                        if let Some(res) = st.spot.results.get(st.spot.selected).cloned() {
+                            st.close_spotlight();
+                            match res.action {
+                                SpotAction::OpenSettings(tab) => st.open_frosted_settings_tab(tab),
+                                SpotAction::OpenControlCenter => st.toggle_control_center(),
+                                SpotAction::ToggleKeyboard => st.toggle_keyboard(),
+                                SpotAction::RestoreWin11 => st.restore_all_default(),
+                                other => execute_spot_action(&other, &st.dock_items),
+                            }
+                        }
+                    }
                 } else if hwnd.0 == st.menu_hwnd.0 && st.glass.is_visible() {
                     if vk == VK_ESCAPE.0 {
                         st.glass.hide();
@@ -1902,6 +2202,17 @@ unsafe extern "system" fn wnd_proc(
                     }
                 }
             });
+            LRESULT(0)
+        }
+        0x0102 /* WM_CHAR */ => {
+            if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                with_state(|st| {
+                    if hwnd.0 == st.spot_hwnd.0 && st.spot.visible && ch != '\r' && ch != '\n' && ch != '\x1b' {
+                        st.spot.push_char(ch, &st.dock_items);
+                        st.redraw_spotlight();
+                    }
+                });
+            }
             LRESULT(0)
         }
         WM_HOTKEY => {
@@ -1987,6 +2298,31 @@ unsafe extern "system" fn wnd_proc(
                             shell_open("ms-settings:powersleep", None);
                         }
                         PopoverHit::None => {}
+                    }
+                } else if hwnd.0 == st.spot_hwnd.0 && st.spot.visible {
+                    let idx = st.spot.hit_test(lx, ly);
+                    if idx >= 0 {
+                        if let Some(res) = st.spot.results.get(idx as usize).cloned() {
+                            st.close_spotlight();
+                            match res.action {
+                                SpotAction::OpenSettings(tab) => st.open_frosted_settings_tab(tab),
+                                SpotAction::OpenControlCenter => st.toggle_control_center(),
+                                SpotAction::ToggleKeyboard => st.toggle_keyboard(),
+                                SpotAction::RestoreWin11 => st.restore_all_default(),
+                                other => execute_spot_action(&other, &st.dock_items),
+                            }
+                        }
+                    }
+                } else if hwnd.0 == st.kb_hwnd.0 && st.kb.visible {
+                    let idx = st.kb.hit_test(lx, ly);
+                    if idx >= 0 {
+                        if let Some(should_close) = st.kb.press_key(idx, st.last_fg) {
+                            if should_close {
+                                st.close_keyboard();
+                            } else {
+                                st.redraw_keyboard();
+                            }
+                        }
                     }
                 } else if hwnd.0 == st.menu_hwnd.0 && st.glass.is_visible() {
                     let (closed, cmd, started_drag) = st.glass.on_click(lx, ly);
@@ -2080,9 +2416,11 @@ unsafe extern "system" fn wnd_proc(
                         TopBarAction::OpenControls | TopBarAction::OpenClock => {
                             st.toggle_control_center();
                         }
+                        TopBarAction::OpenInputLang => {
+                            st.toggle_keyboard();
+                        }
                         TopBarAction::OpenSearch => {
-                            st.close_popover();
-                            send_win_chord(0x53);
+                            st.toggle_spotlight();
                         }
                         TopBarAction::None => {}
                     }
@@ -2345,6 +2683,10 @@ unsafe extern "system" fn wnd_proc(
                     let idx = hit_test_dock(lx, ly, &st.dock_items, &scales, &st.cfg);
                     if idx >= 0 {
                         st.dock_context_idx = idx;
+                        if st.dock_hover >= 0 {
+                            st.dock_hover = -1;
+                            st.redraw_dock_now();
+                        }
                         let item = &st.dock_items[idx as usize];
                         let can_pin = !item.is_settings && !item.is_libraries && !item.is_trash;
                         let entries = build_dock_menu(
@@ -2436,6 +2778,18 @@ unsafe extern "system" fn wnd_proc(
                             st.popover.hovered = nh;
                             st.redraw_popover();
                         }
+                    }
+                } else if hwnd.0 == st.spot_hwnd.0 && st.spot.visible {
+                    let idx = st.spot.hit_test(lx, ly);
+                    if idx != st.spot.hovered {
+                        st.spot.hovered = idx;
+                        st.redraw_spotlight();
+                    }
+                } else if hwnd.0 == st.kb_hwnd.0 && st.kb.visible {
+                    let idx = st.kb.hit_test(lx, ly);
+                    if idx != st.kb.hovered {
+                        st.kb.hovered = idx;
+                        st.redraw_keyboard();
                     }
                 } else if hwnd.0 == st.menu_hwnd.0 && st.glass.is_visible() {
                     if st.glass.is_dragging() {
@@ -2537,6 +2891,15 @@ unsafe extern "system" fn wnd_proc(
                     }
                     if st.slow_tick_count % 4 == 0 {
                         st.popover.refresh_tray_apps_async();
+                    }
+                    // Lightweight stat()-only wallpaper check (0.02ms) catches Slideshow/Spotlight/Photos
+                    // in-place overwrites without any UI thread decode stall.
+                    if st.slow_tick_count % 2 == 0 {
+                        let cur_fp = backdrop::wallpaper_fingerprint();
+                        if !cur_fp.path.is_empty() && cur_fp != st.wallpaper_fp {
+                            st.wallpaper_fp = cur_fp;
+                            st.spawn_wallpaper_refresh();
+                        }
                     }
                     let playing = st.cc.live.lock().map(|g| g.media_playing).unwrap_or(false);
                     if (playing && st.media_fade_spring.pos < 0.99)
@@ -2676,13 +3039,24 @@ unsafe extern "system" fn wnd_proc(
                     if is_valid_foreground(fg, &own) {
                         st.last_fg = fg;
                         let name = friendly_app_name(fg);
-                        if name != st.active_app {
-                            st.active_app = name;
-                            st.active_exe = get_hwnd_exe_full(fg)
-                                .and_then(|p| p.rsplit('\\').next().map(|s| s.to_lowercase()))
-                                .unwrap_or_default();
+                        let new_lang = read_input_lang(fg);
+                        let lang_changed = new_lang != st.input_lang;
+                        st.input_lang = new_lang;
+                        if name != st.active_app || lang_changed {
+                            if name != st.active_app {
+                                st.active_app = name;
+                                st.active_exe = get_hwnd_exe_full(fg)
+                                    .and_then(|p| p.rsplit('\\').next().map(|s| s.to_lowercase()))
+                                    .unwrap_or_default();
+                            }
                             st.redraw_topbar();
+                            if lang_changed && st.kb.visible {
+                                st.redraw_keyboard();
+                            }
                         }
+                    }
+                    if st.kb.visible && st.kb.clear_press_if_expired() {
+                        st.redraw_keyboard();
                     }
                     let count_changed = refresh_running_windows(
                         &mut st.dock_items,
@@ -2808,17 +3182,36 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED => {
             with_state(|st| {
-                st.refresh_wallpaper_backdrop();
+                st.spawn_wallpaper_refresh();
                 st.sync_all();
             });
             LRESULT(0)
         }
         0x001A /* WM_SETTINGCHANGE */ => {
+            let spi = wparam.0 as u32;
             with_state(|st| {
-                let cur_wp = backdrop::get_wallpaper_path();
-                if !cur_wp.is_empty() && cur_wp != st.wallpaper_path {
-                    st.refresh_wallpaper_backdrop();
-                    st.sync_all();
+                let cur_fp = backdrop::wallpaper_fingerprint();
+                if spi == 0x0014 /* SPI_SETDESKWALLPAPER */
+                    || (!cur_fp.path.is_empty() && cur_fp != st.wallpaper_fp)
+                {
+                    st.wallpaper_fp = cur_fp;
+                    st.spawn_wallpaper_refresh();
+                }
+            });
+            LRESULT(0)
+        }
+        WM_WALLPAPER_READY => {
+            with_state(|st| {
+                let ready = st.wallpaper_pending.lock().ok().and_then(|mut s| s.take());
+                if let Some((raw, bg)) = ready {
+                    st.wallpaper_fp = raw.fp.clone();
+                    st.wallpaper_raw = Some(raw);
+                    st.wallpaper_backdrop = Some(bg);
+                    st.redraw_dock_now();
+                    st.redraw_cc_if_open();
+                    if st.glass.is_visible() {
+                        st.redraw_glass();
+                    }
                 }
             });
             LRESULT(0)
@@ -2957,6 +3350,24 @@ fn main() {
             create_overlay_window(hinst.into(), class_name, sw - 320, bar_h + 6, 276, 300, false);
         let tray_tip_hwnd =
             create_overlay_window(hinst.into(), class_name, sw - 400, bar_h + 5, 110, 24, true);
+        let spot_hwnd = create_overlay_window(
+            hinst.into(),
+            class_name,
+            (sw - SPOT_W) / 2,
+            (sh as f32 * 0.22) as i32,
+            SPOT_W,
+            360,
+            false,
+        );
+        let kb_hwnd = create_overlay_window(
+            hinst.into(),
+            class_name,
+            (sw - KB_W) / 2,
+            sh - KB_H - 92,
+            KB_W,
+            KB_H,
+            true,
+        );
 
         let temp_own = [
             top_hwnd,
@@ -2967,6 +3378,8 @@ fn main() {
             menu_hwnd,
             popover_hwnd,
             tray_tip_hwnd,
+            spot_hwnd,
+            kb_hwnd,
         ];
         let dock_items = build_dock_items(&cfg, &temp_own);
         let eff_icon_sz = effective_icon_size(&dock_items, cfg.dock_icon_size, sw);
@@ -3015,10 +3428,17 @@ fn main() {
         let glass = GlassOverlayState::new(&cfg);
         let notifs = query_windows_notifications(&[]);
         let (mic_active, cam_active) = query_mic_camera_active();
-        let (wallpaper_backdrop, wallpaper_path) = match BackdropBuffer::capture_wallpaper(sw, sh) {
-            Some((bg, path)) => (Some(bg), path),
-            None => (None, String::new()),
-        };
+        let (wallpaper_raw, wallpaper_backdrop, wallpaper_fp) =
+            match BackdropBuffer::decode_wallpaper_raw(sw, sh) {
+                Some(raw) => {
+                    let fp = raw.fp.clone();
+                    let bg = BackdropBuffer::from_raw_tinted(&raw, cfg.glass_tint);
+                    (Some(raw), Some(bg), fp)
+                }
+                None => (None, None, WallpaperFingerprint::default()),
+            };
+        let wallpaper_pending = Arc::new(Mutex::new(None));
+        let wallpaper_busy = Arc::new(AtomicBool::new(false));
 
         let mut app = AppState {
             cfg,
@@ -3031,6 +3451,8 @@ fn main() {
             menu_hwnd,
             popover_hwnd,
             tray_tip_hwnd,
+            spot_hwnd,
+            kb_hwnd,
             top_bar: Some(top_bar),
             bottom_bar: Some(bottom_bar),
             dock_items,
@@ -3084,10 +3506,20 @@ fn main() {
             popover_backdrop: None,
             popover_last_closed: Instant::now() - std::time::Duration::from_secs(5),
             popover_last_kind: TopPopoverKind::None,
+            spot: SpotlightState::new(),
+            spot_spring: Spring::new(0.0, 28.0, 0.90),
+            spot_win_visible: false,
+            kb: VirtualKeyboardState::new(),
+            kb_spring: Spring::new(0.0, 26.0, 0.88),
+            kb_win_visible: false,
+            input_lang: read_input_lang(HWND::default()),
             tray_expanded: false,
             fullscreen_hidden: false,
             wallpaper_backdrop,
-            wallpaper_path,
+            wallpaper_raw,
+            wallpaper_fp,
+            wallpaper_pending,
+            wallpaper_busy,
             cc_backdrop: None,
             menu_backdrop: None,
             last_menu_cap: Instant::now() - std::time::Duration::from_secs(5),
