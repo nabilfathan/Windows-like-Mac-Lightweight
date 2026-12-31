@@ -20,15 +20,23 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOOLWINDOW,
 };
 
-pub const DOCK_PAD_X: i32 = 16;
+pub const DOCK_PAD_X: i32 = 18;
+pub const DOCK_PAD_TOP: i32 = 10;
+pub const DOCK_PAD_BOTTOM: i32 = 13;
 pub const DOCK_TOP_PAD: i32 = 44;
 pub const DOCK_BOTTOM_MARGIN: i32 = 8;
 /// Breathing room between a maximized window's bottom edge and the top of the dock pill.
 pub const DOCK_WINDOW_GAP: i32 = 4;
 
+/// Total pill height for an icon size with Yadokari-style top/bottom breathing room.
+#[inline]
+pub fn dock_pill_height(icon_size: i32) -> i32 {
+    icon_size + DOCK_PAD_TOP + DOCK_PAD_BOTTOM
+}
+
 /// Work-area height to reserve so maximized windows end right above the dock pill.
 pub fn dock_reserved_h(cfg: &Config) -> i32 {
-    cfg.dock_icon_size.clamp(38, 54) + 16 + DOCK_BOTTOM_MARGIN + DOCK_WINDOW_GAP
+    dock_pill_height(cfg.dock_icon_size.clamp(38, 54)) + DOCK_BOTTOM_MARGIN + DOCK_WINDOW_GAP
 }
 
 #[derive(Clone)]
@@ -1060,7 +1068,7 @@ pub fn dock_total_width(items: &[DockItem], icon_size: i32) -> i32 {
 
 pub fn dock_pill_rect(items: &[DockItem], hover_scales: &[f32], cfg: &Config) -> (f32, f32, f32, f32) {
     let icon_size = effective_icon_size(items, cfg.dock_icon_size, crate::appbar::screen_width());
-    let dock_h = icon_size + 16;
+    let dock_h = dock_pill_height(icon_size);
     let extra_sum: f32 = if cfg.dock_magnification {
         hover_scales.iter().map(|s| s * 10.0).sum()
     } else {
@@ -1086,7 +1094,7 @@ pub fn position_dock_window(
     hide_offset_y: i32,
 ) {
     let icon_size = effective_icon_size(items, cfg.dock_icon_size, screen_w);
-    let dock_h = icon_size + 16;
+    let dock_h = dock_pill_height(icon_size);
     let canvas_w = dock_total_width(items, icon_size) + 64;
     let wx = (screen_w - canvas_w) / 2;
     let wy = screen_h - dock_h - DOCK_TOP_PAD - DOCK_BOTTOM_MARGIN + hide_offset_y;
@@ -1140,14 +1148,15 @@ pub fn render_dock(
 ) {
     let theme = Theme::from_dark(cfg.dark_mode);
     let icon_size = effective_icon_size(items, cfg.dock_icon_size, screen_w);
-    let dock_h = icon_size + 16;
+    let dock_h = dock_pill_height(icon_size);
     let canvas_w = dock_total_width(items, icon_size) + 64;
-    let canvas_h = dock_h + DOCK_TOP_PAD + 6;
+    let canvas_h = dock_h + DOCK_TOP_PAD + 8;
     let wx = (screen_w - canvas_w) / 2;
     let wy = screen_h - dock_h - DOCK_TOP_PAD - DOCK_BOTTOM_MARGIN + hide_offset_y;
 
     let mut c = Canvas::new(canvas_w, canvas_h);
     let (pill_x, body_y, pill_w, pill_h) = dock_pill_rect(items, hover_scales, cfg);
+    let pill_r = (pill_h * 0.36).clamp(19.0, 26.0);
 
     // Exact-key optical Liquid Glass pill cache: bit-for-bit identical output, 0ms blit when
     // pill geometry & wallpaper backdrop version match (avoids 113k+ SDF/refraction loops!).
@@ -1174,20 +1183,17 @@ pub fn render_dock(
     });
     if !cache_hit {
         c.clear(Rgba::new(0, 0, 0, 0));
-        c.draw_liquid_glass_panel(
+        c.draw_yadokari_dock_glass(
             pill_x,
             body_y,
             pill_w,
             pill_h,
-            TOKENS.r_dock,
+            pill_r,
             wx,
             wy,
             backdrop,
-            theme.dock_body,
-            theme.glass_sheen,
-            theme.dock_border,
-            theme.glass_shadow,
             cfg.dark_mode,
+            theme.glass_shadow,
         );
         DOCK_GLASS_CACHE.with(|cell| {
             *cell.borrow_mut() = Some(DockGlassCache {
@@ -1204,9 +1210,9 @@ pub fn render_dock(
         if i == sep_idx && items.len() > 2 {
             c.fill_rect(
                 (x + 2.0) as i32,
-                body_y as i32 + 11,
+                body_y as i32 + DOCK_PAD_TOP + 4,
                 1,
-                dock_h - 22,
+                icon_size - 8,
                 theme.divider,
             );
             x += 14.0;
@@ -1220,7 +1226,7 @@ pub fn render_dock(
         let extra = sc * 10.0;
         let lift = sc * 8.0;
         let sz = icon_size as f32 + extra;
-        let iy = body_y + 7.0 - lift;
+        let iy = body_y + DOCK_PAD_TOP as f32 - lift;
 
         if hovered == i as i32 {
             let tw = (item.label.chars().count() as i32 * 7 + 26).max(66);
@@ -1239,26 +1245,24 @@ pub fn render_dock(
             c.draw_text(&item.label, tx, ty.round() as i32, tw, th as i32, 12, 1, 1, fg);
         }
 
-        // Soft contact shadow under every plate so all icons sit on the dock the same way.
+        // Whisper-soft contact shadow so squircles sit cleanly inside the clear glass slab
         if !item.is_trash {
             let rr = sz * 0.225;
-            c.fill_rounded_rect(x + 1.5, iy + 2.5, sz - 3.0, sz - 2.0, rr, Rgba::new(0, 0, 0, 30));
-            c.fill_rounded_rect(x + 3.0, iy + 4.0, sz - 6.0, sz - 3.0, rr, Rgba::new(0, 0, 0, 16));
+            c.fill_rounded_rect(x + 1.5, iy + 2.5, sz - 3.0, sz - 1.5, rr, Rgba::new(0, 0, 0, 26));
+            c.fill_rounded_rect(x + 3.0, iy + 4.5, sz - 6.0, sz - 3.0, rr, Rgba::new(0, 0, 0, 14));
         }
         c.blit_scaled(&item.sprite, x, iy, sz, sz);
 
-        // Subtle macOS pill active indicator dot centered beneath open apps
+        // Yadokari-style tiny crisp circular active indicator dot centered in bottom glass cushion
         if item.hwnd.is_some() {
-            let dot_w = 5.0;
-            let dot_h = 3.0;
-            c.fill_rounded_rect(
-                x + sz * 0.5 - dot_w * 0.5,
-                body_y + (dock_h - 5) as f32,
-                dot_w,
-                dot_h,
-                1.5,
-                Rgba::new(theme.text_primary.r, theme.text_primary.g, theme.text_primary.b, 224),
-            );
+            let dot_cx = x + sz * 0.5;
+            let dot_cy = body_y + DOCK_PAD_TOP as f32 + icon_size as f32 + (DOCK_PAD_BOTTOM as f32 * 0.52);
+            let dot_col = if cfg.dark_mode {
+                Rgba::new(255, 255, 255, 235)
+            } else {
+                Rgba::new(16, 20, 28, 225)
+            };
+            c.fill_circle(dot_cx, dot_cy, 2.0, dot_col);
         }
 
         x += sz + TOKENS.dock_gap as f32;

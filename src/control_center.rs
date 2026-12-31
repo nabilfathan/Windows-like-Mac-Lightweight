@@ -220,6 +220,25 @@ impl ControlCenterState {
             .unwrap_or_default()
     }
 
+    pub fn live_sig(&self) -> String {
+        self.live
+            .lock()
+            .map(|g| {
+                format!(
+                    "{}|{}|{}|{}|{:.2}|{:.2}|{}|{}",
+                    g.wifi_connected as u8,
+                    g.wifi_ssid,
+                    g.bluetooth_on as u8,
+                    g.airdrop_on as u8,
+                    g.brightness,
+                    g.volume,
+                    g.muted as u8,
+                    self.dnd_active as u8
+                )
+            })
+            .unwrap_or_default()
+    }
+
     pub fn toggle_wifi_radio(&self) {
         let target_on = if let Ok(mut g) = self.live.lock() {
             g.wifi_connected = !g.wifi_connected;
@@ -715,7 +734,6 @@ pub fn render_control_center_canvas(
 
     let blue = theme.accent;
     let white = Rgba::rgb(255, 255, 255);
-    let use_shadow = cfg.dark_mode;
 
     // 1. Wi-Fi Capsule Pill
     c.draw_liquid_glass_panel(
@@ -740,11 +758,7 @@ pub fn render_control_center_canvas(
         c.fill_circle(46.0, 42.0, 22.0, Rgba::new(255, 255, 255, 38));
         c.draw_wifi_icon_themed(46.0, 47.0, theme.icon_fg);
     }
-    if use_shadow {
-        c.draw_text_shadow("Wi-Fi", 76, 23, 78, 18, 13, 3, 0, theme.text_primary);
-    } else {
-        c.draw_text("Wi-Fi", 76, 23, 78, 18, 13, 3, 0, theme.text_primary);
-    }
+    c.draw_text("Wi-Fi", 76, 23, 78, 18, 13, 2, 0, theme.text_primary);
     c.draw_text(&live.wifi_ssid, 76, 41, 78, 16, 11, 0, 0, theme.text_secondary);
 
     // 2. Bluetooth & Nearby Share (LAN/AirDrop) Circles (sleek proportional radii matching Focus/bottom row)
@@ -807,7 +821,7 @@ pub fn render_control_center_canvas(
     );
     if let Some(ref art) = live.media_art {
         c.blit_scaled_rounded(art, 192.0, 22.0, 44.0, 44.0, 10.0);
-        c.stroke_rounded_rect(192.0, 22.0, 44.0, 44.0, 10.0, 1.0, Rgba::new(255, 255, 255, 95));
+        c.stroke_rounded_rect(192.0, 22.0, 44.0, 44.0, 10.0, 0.8, Rgba::new(255, 255, 255, 34));
     } else {
         c.fill_rounded_rect_grad(
             192.0,
@@ -815,22 +829,18 @@ pub fn render_control_center_canvas(
             44.0,
             44.0,
             10.0,
-            Rgba::new(255, 255, 255, 58),
-            Rgba::new(255, 255, 255, 28),
+            Rgba::new(255, 255, 255, 42),
+            Rgba::new(255, 255, 255, 18),
         );
         c.fill_circle(210.0, 48.0, 3.0, theme.text_secondary);
         c.fill_circle(220.0, 46.0, 3.0, theme.text_secondary);
         c.draw_line(212.5, 48.0, 212.5, 34.0, 1.5, theme.text_secondary);
         c.draw_line(222.5, 46.0, 222.5, 32.0, 1.5, theme.text_secondary);
         c.draw_line(212.5, 34.0, 222.5, 32.0, 2.2, theme.text_secondary);
-        c.stroke_rounded_rect(192.0, 22.0, 44.0, 44.0, 10.0, 1.0, Rgba::new(255, 255, 255, 70));
+        c.stroke_rounded_rect(192.0, 22.0, 44.0, 44.0, 10.0, 0.8, Rgba::new(255, 255, 255, 28));
     }
 
-    if use_shadow {
-        c.draw_text_shadow(&live.media_title, 192, 73, 126, 18, 13, 3, 0, theme.text_primary);
-    } else {
-        c.draw_text(&live.media_title, 192, 73, 126, 18, 13, 3, 0, theme.text_primary);
-    }
+    c.draw_text(&live.media_title, 192, 73, 126, 18, 13, 2, 0, theme.text_primary);
     c.draw_text(&live.media_artist, 192, 90, 126, 16, 11, 0, 0, theme.text_secondary);
 
     let cy_m = 126.0;
@@ -872,11 +882,7 @@ pub fn render_control_center_canvas(
         c.fill_circle(45.0, 199.0, 20.0, Rgba::new(255, 255, 255, 38));
         c.draw_moon_icon(45.0, 199.0, theme.icon_fg);
     }
-    if use_shadow {
-        c.draw_text_shadow("Focus", 74, 190, 78, 18, 13, 2, 0, theme.text_primary);
-    } else {
-        c.draw_text("Focus", 74, 190, 78, 18, 13, 2, 0, theme.text_primary);
-    }
+    c.draw_text("Focus", 74, 190, 78, 18, 13, 2, 0, theme.text_primary);
 
     c.draw_liquid_glass_circle(
         209.0,
@@ -934,11 +940,7 @@ pub fn render_control_center_canvas(
         theme.glass_shadow,
         cfg.dark_mode,
     );
-    if use_shadow {
-        c.draw_text_shadow("Display", 28, 253, 140, 18, 13, 3, 0, theme.text_primary);
-    } else {
-        c.draw_text("Display", 28, 253, 140, 18, 13, 3, 0, theme.text_primary);
-    }
+    c.draw_text("Display", 28, 253, 140, 18, 13, 2, 0, theme.text_primary);
     c.draw_sun_icon(29.0, 290.0, 0.78, theme.text_secondary);
     c.draw_thin_slider(DISP_SLIDER_X, 290.0, DISP_SLIDER_W, live.brightness, theme.track_off);
     c.draw_sun_icon(313.0, 290.0, 1.0, theme.icon_fg);
@@ -959,11 +961,7 @@ pub fn render_control_center_canvas(
         theme.glass_shadow,
         cfg.dark_mode,
     );
-    if use_shadow {
-        c.draw_text_shadow("Sound", 28, 333, 140, 18, 13, 3, 0, theme.text_primary);
-    } else {
-        c.draw_text("Sound", 28, 333, 140, 18, 13, 3, 0, theme.text_primary);
-    }
+    c.draw_text("Sound", 28, 333, 140, 18, 13, 2, 0, theme.text_primary);
     c.draw_volume_icon(25.0, 364.0, theme.text_secondary, false);
     let eff_vol = if live.muted { 0.0 } else { live.volume };
     c.draw_thin_slider(SOUND_SLIDER_X, 370.0, SOUND_SLIDER_W, eff_vol, theme.track_off);
@@ -1062,11 +1060,7 @@ pub fn render_control_center_canvas(
         theme.glass_shadow,
         cfg.dark_mode,
     );
-    if use_shadow {
-        c.draw_text_shadow("Settings & Restore", 106, 488, 132, 28, 11, 2, 1, theme.text_primary);
-    } else {
-        c.draw_text("Settings & Restore", 106, 488, 132, 28, 11, 2, 1, theme.text_primary);
-    }
+    c.draw_text("Settings & Restore", 106, 488, 132, 28, 11, 1, 1, theme.text_primary);
 
     c
 }

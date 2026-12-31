@@ -61,18 +61,18 @@ pub struct Theme {
 impl Theme {
     pub const fn dark() -> Self {
         Self {
-            // Dark Mode Liquid Glass: smoked obsidian crystal (~42% deep slate-black tint)
-            // with the exact same clear radius-3 meniscus refraction & Fresnel crystal rim!
-            glass_body: Rgba::new(14, 18, 26, 108),
-            glass_elevated: Rgba::new(20, 26, 36, 134),
-            glass_sheen: Rgba::new(255, 248, 238, 28),
-            glass_border: Rgba::new(255, 255, 255, 74),
-            glass_shadow: Rgba::new(2, 4, 10, 82),
-            dock_body: Rgba::new(14, 18, 26, 108),
-            dock_border: Rgba::new(255, 255, 255, 76),
-            menu_body: Rgba::new(12, 16, 24, 158),
-            menu_hover: Rgba::new(10, 132, 255, 215),
-            divider: Rgba::new(255, 255, 255, 42),
+            // Dark Mode Liquid Glass: expensive Yadokari optical crystal
+            // (airy smoked veil, environment-coupled whisper rim, ZERO harsh white stroke!)
+            glass_body: Rgba::new(14, 20, 30, 54),
+            glass_elevated: Rgba::new(18, 26, 38, 72),
+            glass_sheen: Rgba::new(238, 248, 255, 22),
+            glass_border: Rgba::new(240, 248, 255, 48),
+            glass_shadow: Rgba::new(2, 5, 12, 68),
+            dock_body: Rgba::new(14, 20, 30, 44),
+            dock_border: Rgba::new(240, 248, 255, 48),
+            menu_body: Rgba::new(16, 22, 34, 96),
+            menu_hover: Rgba::new(10, 132, 255, 220),
+            divider: Rgba::new(255, 255, 255, 26),
             text_primary: Rgba::rgb(252, 250, 248),
             text_secondary: Rgba::new(214, 220, 234, 216),
             accent: Rgba::rgb(10, 132, 255),
@@ -87,18 +87,17 @@ impl Theme {
 
     pub const fn light() -> Self {
         Self {
-            // Light Mode Liquid Glass: the ultra-clear bright optical crystal glass (v16 look)
-            // (~7% crystal sheen, maximum wallpaper clarity through the lens, bright Fresnel rim!)
-            glass_body: Rgba::new(238, 242, 252, 18),
-            glass_elevated: Rgba::new(242, 246, 255, 32),
-            glass_sheen: Rgba::new(255, 252, 246, 38),
-            glass_border: Rgba::new(255, 255, 255, 98),
-            glass_shadow: Rgba::new(4, 6, 12, 66),
-            dock_body: Rgba::new(238, 242, 252, 18),
-            dock_border: Rgba::new(255, 255, 255, 100),
-            menu_body: Rgba::new(34, 42, 56, 114),
-            menu_hover: Rgba::new(10, 132, 255, 215),
-            divider: Rgba::new(255, 255, 255, 50),
+            // Light Mode Liquid Glass: ultra-clean crystal with whisper-soft edge sheen
+            glass_body: Rgba::new(238, 244, 252, 22),
+            glass_elevated: Rgba::new(242, 246, 255, 36),
+            glass_sheen: Rgba::new(255, 253, 250, 26),
+            glass_border: Rgba::new(255, 255, 255, 56),
+            glass_shadow: Rgba::new(4, 6, 12, 52),
+            dock_body: Rgba::new(238, 244, 252, 20),
+            dock_border: Rgba::new(255, 255, 255, 56),
+            menu_body: Rgba::new(30, 38, 52, 92),
+            menu_hover: Rgba::new(10, 132, 255, 220),
+            divider: Rgba::new(255, 255, 255, 32),
             text_primary: Rgba::rgb(254, 253, 252),
             text_secondary: Rgba::new(234, 238, 248, 228),
             accent: Rgba::rgb(10, 132, 255),
@@ -156,15 +155,61 @@ fn font_exists(name: &str) -> bool {
     }
 }
 
-/// Probe installed UI font once: SF Pro Text -> Segoe UI Variable Text -> Inter -> Segoe UI.
+/// Privately load Apple SF Pro (if placed in `%APPDATA%\MacyShell\fonts\`) or local `Inter`
+/// (the neo-grotesque twin of Apple SF Pro) strictly into this process (`FR_PRIVATE`, zero Registry!).
+fn register_private_macos_fonts() {
+    const FR_PRIVATE: u32 = 0x10;
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn AddFontResourceExW(name: *const u16, fl: u32, res: *const std::ffi::c_void) -> i32;
+    }
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let user_font_dir = std::path::PathBuf::from(appdata).join("MacyShell").join("fonts");
+        if let Ok(rd) = std::fs::read_dir(user_font_dir) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+                    if ext.eq_ignore_ascii_case("otf") || ext.eq_ignore_ascii_case("ttf") {
+                        candidates.push(p);
+                    }
+                }
+            }
+        }
+    }
+    for known in [
+        r"C:\Program Files\Android\Android Studio\jbr\lib\fonts\Inter-Regular.otf",
+        r"C:\Program Files\Android\Android Studio\jbr\lib\fonts\Inter-SemiBold.otf",
+        r"C:\Program Files\Android\Android Studio\jbr\lib\fonts\Inter-Italic.otf",
+    ] {
+        let p = std::path::PathBuf::from(known);
+        if p.exists() {
+            candidates.push(p);
+        }
+    }
+    for path in candidates {
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let _ = AddFontResourceExW(wide.as_ptr(), FR_PRIVATE, std::ptr::null());
+        }
+    }
+}
+
+/// Probe installed/private UI font once: SF Pro Text -> SF Pro Display -> Inter -> Segoe UI Variable Text -> Segoe UI.
 pub fn ui_font_family() -> &'static str {
     static FONT: OnceLock<&'static str> = OnceLock::new();
     FONT.get_or_init(|| {
+        register_private_macos_fonts();
         for candidate in [
             "SF Pro Text",
             "SF Pro Display",
-            "Segoe UI Variable Text",
+            "SF Pro",
             "Inter",
+            "Segoe UI Variable Text",
             "Segoe UI",
         ] {
             if font_exists(candidate) {

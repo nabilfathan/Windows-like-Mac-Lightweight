@@ -32,7 +32,7 @@ use control_center::{
     volume_from_x, CcHit, ControlCenterState, CC_H, CC_W,
 };
 use dock::{
-    activate_dock_item, build_dock_items, close_dock_window, dock_total_width,
+    activate_dock_item, build_dock_items, close_dock_window, dock_pill_height, dock_total_width,
     effective_icon_size, get_hwnd_exe_full, hit_test_dock, is_inside_dock_pill,
     launch_new_instance, position_dock_window, refresh_running_windows, render_dock, DockItem,
     DOCK_APP_CATALOG, DOCK_BOTTOM_MARGIN, DOCK_TOP_PAD, DOCK_WINDOW_GAP,
@@ -272,6 +272,7 @@ struct AppState {
     tray_expanded: bool,
     fullscreen_hidden: bool,
     wallpaper_backdrop: Option<BackdropBuffer>,
+    wallpaper_dock_backdrop: Option<BackdropBuffer>,
     wallpaper_raw: Option<RawWallpaper>,
     wallpaper_fp: WallpaperFingerprint,
     wallpaper_pending: Arc<Mutex<Option<(RawWallpaper, BackdropBuffer)>>>,
@@ -286,6 +287,8 @@ struct AppState {
     slow_tick_count: u32,
     fast_tick_count: u32,
     last_media_sig: String,
+    last_cc_sig: String,
+    last_pop_sig: String,
     cleaned_up: bool,
     last_fg: HWND,
     active_app: String,
@@ -327,13 +330,13 @@ impl AppState {
             0
         } else {
             let eff = effective_icon_size(&self.dock_items, self.cfg.dock_icon_size, screen_width());
-            eff + 16 + DOCK_BOTTOM_MARGIN + DOCK_WINDOW_GAP
+            dock_pill_height(eff) + DOCK_BOTTOM_MARGIN + DOCK_WINDOW_GAP
         }
     }
 
     fn dock_max_hide(&self) -> f32 {
         let eff = effective_icon_size(&self.dock_items, self.cfg.dock_icon_size, screen_width());
-        (eff + 16 + DOCK_BOTTOM_MARGIN + 8) as f32
+        (dock_pill_height(eff) + DOCK_BOTTOM_MARGIN + 8) as f32
     }
 
     /// Re-apply both AppBar rects after another AppBar (the taskbar) moved or changed state.
@@ -749,7 +752,7 @@ impl AppState {
                 let _ = ShowWindow(self.popover_hwnd, SW_HIDE);
                 let _ = DwmFlush();
             }
-            self.popover_backdrop = BackdropBuffer::capture_screen_region_frosted_tinted(
+            self.popover_backdrop = BackdropBuffer::capture_screen_region_popover_tinted(
                 x,
                 y,
                 w,
@@ -932,6 +935,7 @@ impl AppState {
     fn refresh_wallpaper_tint_fast(&mut self) {
         if let Some(ref raw) = self.wallpaper_raw {
             self.wallpaper_backdrop = Some(BackdropBuffer::from_raw_tinted(raw, self.cfg.glass_tint));
+            self.wallpaper_dock_backdrop = Some(BackdropBuffer::from_raw_dock_crystal(raw, self.cfg.glass_tint));
         } else {
             self.spawn_wallpaper_refresh();
         }
@@ -990,7 +994,7 @@ impl AppState {
                 &scales,
                 &self.cfg,
                 (self.dock_hide_spring.pos * max_hide).round() as i32,
-                self.wallpaper_backdrop.as_ref(),
+                self.wallpaper_dock_backdrop.as_ref(),
             );
         }
     }
@@ -1003,13 +1007,23 @@ impl AppState {
                     let _ = ShowWindow(self.menu_hwnd, SW_HIDE);
                     let _ = DwmFlush();
                 }
-                self.menu_backdrop = BackdropBuffer::capture_screen_region_frosted_tinted(
-                    x,
-                    y,
-                    w,
-                    h,
-                    self.cfg.glass_tint,
-                );
+                self.menu_backdrop = if is_settings {
+                    BackdropBuffer::capture_screen_region_frosted_tinted(
+                        x,
+                        y,
+                        w,
+                        h,
+                        self.cfg.glass_tint,
+                    )
+                } else {
+                    BackdropBuffer::capture_screen_region_popover_tinted(
+                        x,
+                        y,
+                        w,
+                        h,
+                        self.cfg.glass_tint,
+                    )
+                };
                 self.last_menu_cap = Instant::now();
                 self.glass.invalidate_cache();
             }
@@ -1434,7 +1448,7 @@ impl AppState {
                     &scales,
                     &self.cfg,
                     hide_y,
-                    self.wallpaper_backdrop.as_ref(),
+                    self.wallpaper_dock_backdrop.as_ref(),
                 );
             } else if dock_hide_moved {
                 // Fast ~0.01ms GPU window slide — zero optical glass recompute!
@@ -1558,7 +1572,7 @@ impl AppState {
                             &scales,
                             &self.cfg,
                             (self.dock_hide_spring.pos * max_hide).round() as i32,
-                            self.wallpaper_backdrop.as_ref(),
+                            self.wallpaper_dock_backdrop.as_ref(),
                         );
                     }
                     unsafe {
@@ -1586,7 +1600,7 @@ impl AppState {
                         &scales,
                         &self.cfg,
                         (self.dock_hide_spring.pos * max_hide).round() as i32,
-                        self.wallpaper_backdrop.as_ref(),
+                        self.wallpaper_dock_backdrop.as_ref(),
                     );
                 }
                 self.redraw_glass();
@@ -1606,7 +1620,7 @@ impl AppState {
                     &scales,
                     &self.cfg,
                     (self.dock_hide_spring.pos * max_hide).round() as i32,
-                    self.wallpaper_backdrop.as_ref(),
+                    self.wallpaper_dock_backdrop.as_ref(),
                 );
                 let bh = self.dock_appbar_h();
                 if let Some(bar) = &mut self.bottom_bar {
@@ -1888,7 +1902,7 @@ impl AppState {
                 &scales,
                 &self.cfg,
                 (self.dock_hide_spring.pos * max_hide).round() as i32,
-                self.wallpaper_backdrop.as_ref(),
+                self.wallpaper_dock_backdrop.as_ref(),
             );
         } else {
             if let Some(bar) = &mut self.bottom_bar {
@@ -2297,6 +2311,26 @@ unsafe extern "system" fn wnd_proc(
                             st.close_popover();
                             shell_open("ms-settings:powersleep", None);
                         }
+                        PopoverHit::NotifDismiss(idx) => {
+                            if let Some(id) = st.popover.notif_id_at(idx) {
+                                dismiss_os_notification(id);
+                            }
+                            st.notifs = query_windows_notifications(&st.local_events);
+                            st.popover.set_notifs(&st.notifs);
+                            st.redraw_popover();
+                        }
+                        PopoverHit::NotifCalendar => {
+                            st.close_popover();
+                            shell_open("outlookcal:", None);
+                        }
+                        PopoverHit::NotifOpenWin => {
+                            st.close_popover();
+                            send_win_chord(0x4E);
+                        }
+                        PopoverHit::NotifPrivacy => {
+                            st.close_popover();
+                            shell_open("ms-settings:privacy-notifications", None);
+                        }
                         PopoverHit::None => {}
                     }
                 } else if hwnd.0 == st.spot_hwnd.0 && st.spot.visible {
@@ -2413,8 +2447,13 @@ unsafe extern "system" fn wnd_proc(
                         TopBarAction::OpenPower(cx) => {
                             st.open_or_toggle_popover(TopPopoverKind::Battery { anchor_x: cx });
                         }
-                        TopBarAction::OpenControls | TopBarAction::OpenClock => {
+                        TopBarAction::OpenControls => {
                             st.toggle_control_center();
+                        }
+                        TopBarAction::OpenClock => {
+                            st.notifs = query_windows_notifications(&st.local_events);
+                            st.popover.set_notifs(&st.notifs);
+                            st.open_or_toggle_popover(TopPopoverKind::Notifications);
                         }
                         TopBarAction::OpenInputLang => {
                             st.toggle_keyboard();
@@ -2951,6 +2990,9 @@ unsafe extern "system" fn wnd_proc(
                             st.last_notif_sig = sig;
                         }
                         st.notifs = feed;
+                        if matches!(st.popover.kind, TopPopoverKind::Notifications) {
+                            st.popover.set_notifs(&st.notifs);
+                        }
                     }
 
                     // Auto-pop Notch when a mobile LAN upload arrives or progresses!
@@ -3032,6 +3074,23 @@ unsafe extern "system" fn wnd_proc(
                             st.redraw_cc_if_open();
                         }
                     }
+                    // Instant real-time sync for Control Center & Popovers when Windows state changes!
+                    if st.cc.visible {
+                        let csig = st.cc.live_sig();
+                        if csig != st.last_cc_sig {
+                            st.last_cc_sig = csig;
+                            st.redraw_cc_if_open();
+                        }
+                    }
+                    if st.popover.is_open() {
+                        let psig = st.popover.data_sig();
+                        let csig = st.cc.live_sig();
+                        if psig != st.last_pop_sig || csig != st.last_cc_sig {
+                            st.last_pop_sig = psig;
+                            st.last_cc_sig = csig;
+                            st.redraw_popover();
+                        }
+                    }
                     if st.cfg.hide_taskbar && st.cfg.active_mode {
                         enforce_taskbar_hidden();
                     }
@@ -3077,7 +3136,7 @@ unsafe extern "system" fn wnd_proc(
                             &scales,
                             &st.cfg,
                             (st.dock_hide_spring.pos * max_hide).round() as i32,
-                            st.wallpaper_backdrop.as_ref(),
+                            st.wallpaper_dock_backdrop.as_ref(),
                         );
                     }
                     st.update_traffic_overlay();
@@ -3205,6 +3264,7 @@ unsafe extern "system" fn wnd_proc(
                 let ready = st.wallpaper_pending.lock().ok().and_then(|mut s| s.take());
                 if let Some((raw, bg)) = ready {
                     st.wallpaper_fp = raw.fp.clone();
+                    st.wallpaper_dock_backdrop = Some(BackdropBuffer::from_raw_dock_crystal(&raw, st.cfg.glass_tint));
                     st.wallpaper_raw = Some(raw);
                     st.wallpaper_backdrop = Some(bg);
                     st.redraw_dock_now();
@@ -3384,13 +3444,14 @@ fn main() {
         let dock_items = build_dock_items(&cfg, &temp_own);
         let eff_icon_sz = effective_icon_size(&dock_items, cfg.dock_icon_size, sw);
         let dock_w = dock_total_width(&dock_items, eff_icon_sz) + 64;
+        let dock_pill_h = dock_pill_height(eff_icon_sz);
         let dock_hwnd = create_overlay_window(
             hinst.into(),
             class_name,
             (sw - dock_w) / 2,
-            sh - (eff_icon_sz + 16 + DOCK_TOP_PAD + DOCK_BOTTOM_MARGIN),
+            sh - (dock_pill_h + DOCK_TOP_PAD + DOCK_BOTTOM_MARGIN),
             dock_w,
-            eff_icon_sz + 16 + DOCK_TOP_PAD + 6,
+            dock_pill_h + DOCK_TOP_PAD + 8,
             true,
         );
         let dock_springs = vec![Spring::new(0.0, 28.0, 0.82); dock_items.len()];
@@ -3399,7 +3460,7 @@ fn main() {
         let init_dock_res = if cfg.dock_auto_hide {
             0
         } else {
-            eff_icon_sz + 16 + DOCK_BOTTOM_MARGIN + DOCK_WINDOW_GAP
+            dock_pill_h + DOCK_BOTTOM_MARGIN + DOCK_WINDOW_GAP
         };
         let bottom_bar = make_bottom_bar(dock_hwnd, init_dock_res);
 
@@ -3428,14 +3489,15 @@ fn main() {
         let glass = GlassOverlayState::new(&cfg);
         let notifs = query_windows_notifications(&[]);
         let (mic_active, cam_active) = query_mic_camera_active();
-        let (wallpaper_raw, wallpaper_backdrop, wallpaper_fp) =
+        let (wallpaper_raw, wallpaper_backdrop, wallpaper_dock_backdrop, wallpaper_fp) =
             match BackdropBuffer::decode_wallpaper_raw(sw, sh) {
                 Some(raw) => {
                     let fp = raw.fp.clone();
                     let bg = BackdropBuffer::from_raw_tinted(&raw, cfg.glass_tint);
-                    (Some(raw), Some(bg), fp)
+                    let dock_bg = BackdropBuffer::from_raw_dock_crystal(&raw, cfg.glass_tint);
+                    (Some(raw), Some(bg), Some(dock_bg), fp)
                 }
-                None => (None, None, WallpaperFingerprint::default()),
+                None => (None, None, None, WallpaperFingerprint::default()),
             };
         let wallpaper_pending = Arc::new(Mutex::new(None));
         let wallpaper_busy = Arc::new(AtomicBool::new(false));
@@ -3516,6 +3578,7 @@ fn main() {
             tray_expanded: false,
             fullscreen_hidden: false,
             wallpaper_backdrop,
+            wallpaper_dock_backdrop,
             wallpaper_raw,
             wallpaper_fp,
             wallpaper_pending,
@@ -3530,6 +3593,8 @@ fn main() {
             slow_tick_count: 0,
             fast_tick_count: 0,
             last_media_sig: String::new(),
+            last_cc_sig: String::new(),
+            last_pop_sig: String::new(),
             cleaned_up: false,
             last_fg: HWND::default(),
             active_app: "Libraries".to_string(),

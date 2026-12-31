@@ -336,9 +336,9 @@ pub fn render_topbar(
         false,
     );
     if cfg.dark_mode {
-        c.draw_text_shadow(app_label, app_x, 0, app_w, bar_h, 12, 3, 1, fg);
+        c.draw_text_shadow(app_label, app_x, 0, app_w, bar_h, 13, 2, 1, fg);
     } else {
-        c.draw_text(app_label, app_x, 0, app_w, bar_h, 12, 3, 1, fg);
+        c.draw_text(app_label, app_x, 0, app_w, bar_h, 13, 2, 1, fg);
     }
 
     // --- Left: Menu Items ---
@@ -363,9 +363,9 @@ pub fn render_topbar(
             false,
         );
         if cfg.dark_mode {
-            c.draw_text_shadow(label, mx, 0, *w, bar_h, 12, 1, 1, fg_muted);
+            c.draw_text_shadow(label, mx, 0, *w, bar_h, 13, 1, 1, fg);
         } else {
-            c.draw_text(label, mx, 0, *w, bar_h, 12, 1, 1, fg_muted);
+            c.draw_text(label, mx, 0, *w, bar_h, 13, 1, 1, fg);
         }
         mx += *w + 2;
     }
@@ -376,11 +376,12 @@ pub fn render_topbar(
         let is_hov = action_matches_same_kind(hovered, slot.action);
         match slot.action {
             TopBarAction::OpenClock => {
-                draw_bar_hover(&mut c, slot.x, slot.w, bar_h, is_hov, false, cfg.dark_mode, true);
+                let is_act = matches!(live.active_popover, TopPopoverKind::Notifications);
+                draw_bar_hover(&mut c, slot.x, slot.w, bar_h, is_hov, is_act, cfg.dark_mode, true);
                 if cfg.dark_mode {
-                    c.draw_text_shadow(&stats.mac_datetime, slot.x, 0, slot.w, bar_h, 12, 2, 1, fg);
+                    c.draw_text_shadow(&stats.mac_datetime, slot.x, 0, slot.w, bar_h, 12, 1, 1, fg);
                 } else {
-                    c.draw_text(&stats.mac_datetime, slot.x, 0, slot.w, bar_h, 12, 2, 1, fg);
+                    c.draw_text(&stats.mac_datetime, slot.x, 0, slot.w, bar_h, 12, 1, 1, fg);
                 }
             }
             TopBarAction::OpenControls => {
@@ -403,15 +404,11 @@ pub fn render_topbar(
             TopBarAction::OpenInputLang => {
                 draw_bar_hover(&mut c, slot.x, slot.w, bar_h, is_hov, live.keyboard_open, cfg.dark_mode, false);
                 let lang = std::str::from_utf8(&live.input_lang).unwrap_or("EN");
-                c.fill_rounded_rect(
-                    slot.x as f32 + 3.0,
-                    mid_y - 7.5,
-                    22.0,
-                    15.0,
-                    4.0,
-                    Rgba::new(255, 255, 255, if live.keyboard_open { 64 } else { 32 }),
-                );
-                c.draw_text(lang, slot.x + 3, 0, 22, bar_h, 9, 3, 1, fg);
+                if cfg.dark_mode {
+                    c.draw_text_shadow(lang, slot.x, 0, slot.w, bar_h, 12, 1, 1, fg);
+                } else {
+                    c.draw_text(lang, slot.x, 0, slot.w, bar_h, 12, 1, 1, fg);
+                }
             }
             TopBarAction::OpenPower(_) => {
                 let is_act = matches!(live.active_popover, TopPopoverKind::Battery { .. });

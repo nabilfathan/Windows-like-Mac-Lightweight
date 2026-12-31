@@ -349,8 +349,8 @@ impl GlassOverlayState {
         entries: Vec<GlassMenuEntry>,
         anchor_bottom: bool,
     ) {
-        let w = 240;
-        let mut h = 14;
+        let w = 258;
+        let mut h = 20;
         for e in &entries {
             if e.separator_before {
                 h += 9;
@@ -487,7 +487,7 @@ impl GlassOverlayState {
             let py0 = (panel_h - 3) as f32;
             c.fill_triangle(*px - 8.0, py0, *px + 8.0, py0, *px, py0 + 9.0, theme.menu_body);
         }
-        let mut cy = 7;
+        let mut cy = 8;
         for (idx, e) in entries.iter().enumerate() {
             if e.separator_before {
                 c.fill_rect(14, cy + 4, *w - 28, 1, theme.divider);
@@ -521,18 +521,15 @@ impl GlassOverlayState {
                     },
                 );
             }
-            if cfg.dark_mode && !is_hov {
-                c.draw_text_shadow(&e.label, 28, cy, *w - 92, 26, 12, 1, 0, fg);
-            } else {
-                c.draw_text(&e.label, 28, cy, *w - 92, 26, 12, 1, 0, fg);
-            }
+            // Authentic macOS 13pt clean CoreText typography (NO black 1px drop shadow inside menus!)
+            c.draw_text(&e.label, 24, cy, *w - 94, 26, 13, 1, 0, fg);
             if !e.shortcut.is_empty() {
                 let sc_col = if is_hov {
                     Rgba::new(255, 255, 255, 225)
                 } else {
                     theme.text_secondary
                 };
-                c.draw_text(e.shortcut, *w - 86, cy, 72, 26, 10, 0, 2, sc_col);
+                c.draw_text(e.shortcut, *w - 86, cy, 70, 26, 11, 0, 2, sc_col);
             }
             cy += 28;
         }

@@ -4,11 +4,11 @@ use std::os::windows::ffi::OsStrExt;
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW,
-    SelectObject, SetBkColor, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, CLEARTYPE_QUALITY, DEFAULT_CHARSET, DEFAULT_PITCH,
+    SelectObject, SetBkColor, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DEFAULT_CHARSET, DEFAULT_PITCH,
     DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
-    DT_VCENTER, FF_SWISS, FW_BOLD, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD, HBITMAP, HFONT,
-    OUT_TT_PRECIS,
+    DT_VCENTER, FF_SWISS, FW_BOLD, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD, HBITMAP, HDC, HFONT,
+    HGDIOBJ, OUT_TT_PRECIS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
 
@@ -553,11 +553,14 @@ impl Canvas {
         let hy = h * 0.5;
         let cx = x + hx;
         let cy = y + hy;
+        let scx = win_x as f32 + cx;
+        let scy = win_y as f32 + cy;
 
         let tint_a = tint.a as f32 / 255.0;
         let sheen_a = sheen.a as f32 / 255.0;
         let eps = 0.75f32;
-        let lens_band = 15.0f32.min(h.min(w) * 0.42).max(6.0);
+        let lens_band = 15.0f32.min(h.min(w) * 0.42).max(7.0);
+        let zoom_inv = 1.0 / 1.028f32;
 
         let x0 = (x - 1.5).floor().max(0.0) as i32;
         let y0 = (y - 1.5).floor().max(0.0) as i32;
@@ -568,9 +571,15 @@ impl Canvas {
             let row = (py * self.width) as usize;
             let pyf = py as f32 + 0.5;
             let vt = ((pyf - y) / h.max(1.0)).clamp(0.0, 1.0);
-            let top_sheen = if vt < 0.34 {
-                let k = 1.0 - vt / 0.34;
-                sheen_a * 0.55 * k * k
+            let top_sheen = if vt < 0.26 {
+                let k = 1.0 - vt / 0.26;
+                sheen_a * 0.65 * k * k
+            } else {
+                0.0
+            };
+            let bot_bounce = if vt > 0.80 {
+                let k = (vt - 0.80) / 0.20;
+                0.042 * k * k
             } else {
                 0.0
             };
@@ -584,13 +593,13 @@ impl Canvas {
                 }
 
                 let idx = row + px as usize;
-                let sx = win_x as f32 + pxf;
-                let sy = win_y as f32 + pyf;
+                let sx = scx + (win_x as f32 + pxf - scx) * zoom_inv;
+                let sy = scy + (win_y as f32 + pyf - scy) * zoom_inv;
                 let edge = (-d).max(0.0);
 
-                // True macOS 27 Liquid Glass convex meniscus lens refraction + whisper-subtle
-                // dispersion strictly along the outer curved rim (zero distortion in the center!)
-                let (mut gr, mut gg, mut gb, rim_fresnel, inner_dip) = if edge < lens_band {
+                // Unified Yadokari Liquid Glass convex meniscus refraction + RGB dispersion
+                // + whisper-soft inner depth (ZERO chalky white Fresnel halo!)
+                let (mut gr, mut gg, mut gb, rim_caustic, inner_dip) = if edge < lens_band {
                     let gx = sd_rounded_rect(pxf + eps, pyf, cx, cy, hx, hy, r)
                         - sd_rounded_rect(pxf - eps, pyf, cx, cy, hx, hy, r);
                     let gy = sd_rounded_rect(pxf, pyf + eps, cx, cy, hx, hy, r)
@@ -599,9 +608,9 @@ impl Canvas {
                     let nx = gx / glen;
                     let ny = gy / glen;
                     let norm_e = 1.0 - edge / lens_band;
-                    let curve = norm_e * norm_e * norm_e;
-                    let refract = curve * 15.0;
-                    let disp = curve * 1.3;
+                    let curve = norm_e.powf(2.35);
+                    let refract = curve * 18.0;
+                    let disp = curve * 1.35;
 
                     let (r_s, _, _) =
                         bg.sample_rgb(sx - nx * (refract + disp), sy - ny * (refract + disp));
@@ -609,40 +618,35 @@ impl Canvas {
                     let (_, _, b_s) =
                         bg.sample_rgb(sx - nx * (refract - disp), sy - ny * (refract - disp));
 
-                    // Dual diagonal specular Fresnel catch-light (top-left + bottom-right glass bevel)
-                    let diag = (nx * -0.707 + ny * -0.707).abs();
-                    let fresnel = norm_e.powf(2.6) * (0.14 + 0.30 * diag);
-                    // Subtle optical thickness shadow just inside the glass rim
-                    let dip = if edge > 2.0 && edge < 9.0 {
-                        let k = 1.0 - ((edge - 5.5).abs() / 3.5).clamp(0.0, 1.0);
-                        k * 0.08
+                    let top_left = (-nx * 0.55 - ny * 0.83).max(0.0);
+                    let caustic = norm_e.powf(5.2) * (0.025 + 0.065 * top_left);
+                    let dip = if edge > 1.2 && edge < 5.2 {
+                        let k = 1.0 - ((edge - 2.9).abs() / 2.3).clamp(0.0, 1.0);
+                        k * 0.075
                     } else {
                         0.0
                     };
-                    (r_s, g_s, b_s, fresnel, dip)
+                    (r_s, g_s, b_s, caustic, dip)
                 } else {
                     let (r_s, g_s, b_s) = bg.sample_rgb(sx, sy);
                     (r_s, g_s, b_s, 0.0, 0.0)
                 };
 
-                // Ultra-clean crystal tint (~6-8% opacity — NO milky grey fog!)
                 gr = gr * (1.0 - tint_a) + tint.r as f32 * tint_a;
                 gg = gg * (1.0 - tint_a) + tint.g as f32 * tint_a;
                 gb = gb * (1.0 - tint_a) + tint.b as f32 * tint_a;
 
-                // Subtle inner optical depth
                 if inner_dip > 0.0 {
                     gr *= 1.0 - inner_dip;
                     gg *= 1.0 - inner_dip;
                     gb *= 1.0 - inner_dip;
                 }
 
-                // Crisp diagonal specular sheen & Fresnel rim glow
-                let tot_spec = (top_sheen + rim_fresnel).min(0.62);
+                let tot_spec = (top_sheen * 0.65 + bot_bounce * 0.65 + rim_caustic).min(0.28);
                 if tot_spec > 0.0 {
-                    gr = gr * (1.0 - tot_spec) + 255.0 * tot_spec;
-                    gg = gg * (1.0 - tot_spec) + 252.0 * tot_spec;
-                    gb = gb * (1.0 - tot_spec) + 248.0 * tot_spec;
+                    gr = gr * (1.0 - tot_spec) + 244.0 * tot_spec;
+                    gg = gg * (1.0 - tot_spec) + 250.0 * tot_spec;
+                    gb = gb * (1.0 - tot_spec) + 255.0 * tot_spec;
                 }
 
                 let glass_px = Rgba::new(
@@ -655,25 +659,248 @@ impl Canvas {
             }
         }
 
-        // Crisp diagonal Liquid Glass specular edge (bright top-left & bottom-right corners,
-        // whisper-thin delicate sides) — exact macOS 27 / Yadokari optical signature!
+        // Environment-coupled low-contrast optical rim: picks up local refracted color & luminance
+        // so dark areas NEVER get a harsh white wireframe stroke ("mahal" Yadokari bevel!)
         if border.a > 0 {
+            let rim_scale = (border.a as f32 / 52.0).clamp(0.45, 1.35);
             for py in y0..y1 {
                 let row = (py * self.width) as usize;
                 let pyf = py as f32 + 0.5;
-                let u_y = (pyf - cy) / hy.max(1.0);
                 for px in x0..x1 {
                     let pxf = px as f32 + 0.5;
                     let d = sd_rounded_rect(pxf, pyf, cx, cy, hx, hy, r);
-                    let cov = 0.5 - ((d + 0.45).abs() - 0.5);
+                    let cov = 0.5 - ((d + 0.38).abs() - 0.42);
                     if cov > 0.0 {
-                        let u_x = (pxf - cx) / hx.max(1.0);
-                        let diag = ((u_x + u_y) * 0.5).abs().clamp(0.0, 1.0);
-                        let alpha = ((border.a as f32) * (0.28 + 0.95 * diag)).clamp(0.0, 210.0) as u8;
-                        let rim_col = Rgba::new(255, 253, 250, alpha);
+                        let gx = sd_rounded_rect(pxf + eps, pyf, cx, cy, hx, hy, r)
+                            - sd_rounded_rect(pxf - eps, pyf, cx, cy, hx, hy, r);
+                        let gy = sd_rounded_rect(pxf, pyf + eps, cx, cy, hx, hy, r)
+                            - sd_rounded_rect(pxf, pyf - eps, cx, cy, hx, hy, r);
+                        let glen = (gx * gx + gy * gy).sqrt().max(0.0001);
+                        let nx = gx / glen;
+                        let ny = gy / glen;
+
+                        let sx = win_x as f32 + pxf - nx * 6.0;
+                        let sy = win_y as f32 + pyf - ny * 6.0;
+                        let (br, bgc, bb) = bg.sample_rgb(sx, sy);
+                        let luma = (0.2126 * br + 0.7152 * bgc + 0.0722 * bb) / 255.0;
+
+                        let top_left = ((-nx * 0.52 - ny * 0.85).max(0.0)).powf(1.55);
+                        let bot_right = ((nx * 0.45 + ny * 0.89).max(0.0)).powf(2.1) * 0.38;
+                        let catch = (top_left + bot_right).min(1.0);
+
+                        let alpha = ((18.0 + (38.0 + 32.0 * luma) * catch) * rim_scale)
+                            .round()
+                            .clamp(0.0, 92.0) as u8;
+                        let rr = (br * 0.38 + 244.0 * 0.62).round().clamp(0.0, 255.0) as u8;
+                        let rg = (bgc * 0.38 + 250.0 * 0.62).round().clamp(0.0, 255.0) as u8;
+                        let rb = (bb * 0.38 + 255.0 * 0.62).round().clamp(0.0, 255.0) as u8;
                         let idx = row + px as usize;
-                        self.pixels[idx] = blend_pixel(self.pixels[idx], rim_col, cov);
+                        self.pixels[idx] = blend_pixel(self.pixels[idx], Rgba::new(rr, rg, rb, alpha), cov);
                     }
+                }
+            }
+        }
+    }
+
+    /// Yadokari-style crystal-clear Liquid Glass slab renderer (Dock only):
+    /// - Razor-clear interior (subtle `1.035x` optical zoom toward pill center)
+    /// - Dramatic convex meniscus refraction + RGB dispersion strictly inside the curved outer rim
+    /// - Physical glass-edge inner shadow + razor-crisp horizontal top/bottom & corner specular rim
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_yadokari_dock_glass(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        r: f32,
+        win_x: i32,
+        win_y: i32,
+        backdrop: Option<&BackdropBuffer>,
+        dark_mode: bool,
+        shadow: Rgba,
+    ) {
+        let Some(bg) = backdrop else {
+            let fallback_tint = if dark_mode {
+                Rgba::new(14, 18, 28, 92)
+            } else {
+                Rgba::new(235, 244, 255, 42)
+            };
+            self.draw_liquid_glass_themed(
+                x,
+                y,
+                w,
+                h,
+                r,
+                fallback_tint,
+                Rgba::new(255, 255, 255, 36),
+                Rgba::new(235, 248, 255, 130),
+                shadow,
+            );
+            return;
+        };
+
+        // Soft floating ambient drop shadow underneath the glass slab
+        let wide_sh = Rgba::new(shadow.r, shadow.g, shadow.b, (shadow.a as f32 * 0.45) as u8);
+        self.fill_rounded_rect(x - 1.0, y + 6.0, w + 2.0, h, r + 2.0, wide_sh);
+        self.fill_rounded_rect(x, y + 3.0, w, h, r, shadow);
+
+        let hx = w * 0.5;
+        let hy = h * 0.5;
+        let cx = x + hx;
+        let cy = y + hy;
+        let scx = win_x as f32 + cx;
+        let scy = win_y as f32 + cy;
+
+        // Subtle crystal veil (much clearer than frosted panels so bent wallpaper reads sharply!)
+        let (tint_r, tint_g, tint_b, tint_a) = if dark_mode {
+            (14.0f32, 20.0f32, 30.0f32, 0.11f32)
+        } else {
+            (232.0f32, 244.0f32, 255.0f32, 0.06f32)
+        };
+
+        let eps = 0.75f32;
+        let lens_band = 16.0f32.min(h * 0.44).max(8.0);
+        let zoom_inv = 1.0 / 1.035f32;
+
+        let x0 = (x - 1.5).floor().max(0.0) as i32;
+        let y0 = (y - 1.5).floor().max(0.0) as i32;
+        let x1 = (x + w + 1.5).ceil().min(self.width as f32) as i32;
+        let y1 = (y + h + 1.5).ceil().min(self.height as f32) as i32;
+
+        for py in y0..y1 {
+            let row = (py * self.width) as usize;
+            let pyf = py as f32 + 0.5;
+            let vt = ((pyf - y) / h.max(1.0)).clamp(0.0, 1.0);
+            let top_glaze = if vt < 0.22 {
+                let k = 1.0 - vt / 0.22;
+                0.055 * k * k
+            } else {
+                0.0
+            };
+            let bot_bounce = if vt > 0.82 {
+                let k = (vt - 0.82) / 0.18;
+                0.032 * k * k
+            } else {
+                0.0
+            };
+
+            for px in x0..x1 {
+                let pxf = px as f32 + 0.5;
+                let d = sd_rounded_rect(pxf, pyf, cx, cy, hx, hy, r);
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                if cov <= 0.001 {
+                    continue;
+                }
+
+                // Slight optical slab zoom toward center of Dock bar
+                let sx_base = scx + (win_x as f32 + pxf - scx) * zoom_inv;
+                let sy_base = scy + (win_y as f32 + pyf - scy) * zoom_inv;
+                let edge = (-d).max(0.0);
+
+                let (mut gr, mut gg, mut gb, rim_caustic, edge_shade) = if edge < lens_band {
+                    let gx = sd_rounded_rect(pxf + eps, pyf, cx, cy, hx, hy, r)
+                        - sd_rounded_rect(pxf - eps, pyf, cx, cy, hx, hy, r);
+                    let gy = sd_rounded_rect(pxf, pyf + eps, cx, cy, hx, hy, r)
+                        - sd_rounded_rect(pxf, pyf - eps, cx, cy, hx, hy, r);
+                    let glen = (gx * gx + gy * gy).sqrt().max(0.0001);
+                    let nx = gx / glen;
+                    let ny = gy / glen;
+
+                    let norm_e = 1.0 - edge / lens_band;
+                    let curve = norm_e.powf(2.35);
+                    let refract = curve * 21.0;
+                    let disp = curve * 1.65;
+
+                    let (r_s, _, _) = bg.sample_rgb(
+                        sx_base - nx * (refract + disp),
+                        sy_base - ny * (refract + disp),
+                    );
+                    let (_, g_s, _) =
+                        bg.sample_rgb(sx_base - nx * refract, sy_base - ny * refract);
+                    let (_, _, b_s) = bg.sample_rgb(
+                        sx_base - nx * (refract - disp),
+                        sy_base - ny * (refract - disp),
+                    );
+
+                    // Ultra-thin edge caustics (NO wide milky white fog!)
+                    let top_left = (-nx * 0.50 - ny * 0.86).max(0.0);
+                    let caustic = norm_e.powf(5.4) * (0.028 + 0.068 * top_left);
+                    let shade = if edge > 1.2 && edge < 5.2 {
+                        let k = 1.0 - ((edge - 2.9).abs() / 2.3).clamp(0.0, 1.0);
+                        k * 0.09
+                    } else {
+                        0.0
+                    };
+                    (r_s, g_s, b_s, caustic, shade)
+                } else {
+                    let (r_s, g_s, b_s) = bg.sample_rgb(sx_base, sy_base);
+                    (r_s, g_s, b_s, 0.0, 0.0)
+                };
+
+                gr = gr * (1.0 - tint_a) + tint_r * tint_a;
+                gg = gg * (1.0 - tint_a) + tint_g * tint_a;
+                gb = gb * (1.0 - tint_a) + tint_b * tint_a;
+
+                if edge_shade > 0.0 {
+                    gr *= 1.0 - edge_shade;
+                    gg *= 1.0 - edge_shade;
+                    gb *= 1.0 - edge_shade;
+                }
+
+                let spec = (top_glaze + bot_bounce + rim_caustic).min(0.26);
+                if spec > 0.0 {
+                    gr = gr * (1.0 - spec) + 244.0 * spec;
+                    gg = gg * (1.0 - spec) + 250.0 * spec;
+                    gb = gb * (1.0 - spec) + 255.0 * spec;
+                }
+
+                let idx = row + px as usize;
+                let px_out = Rgba::new(
+                    gr.round().clamp(0.0, 255.0) as u8,
+                    gg.round().clamp(0.0, 255.0) as u8,
+                    gb.round().clamp(0.0, 255.0) as u8,
+                    255,
+                );
+                self.pixels[idx] = blend_pixel(self.pixels[idx], px_out, cov);
+            }
+        }
+
+        // Environment-coupled low-contrast optical Dock rim (picks up wallpaper color & luma — ZERO harsh white outline!)
+        for py in y0..y1 {
+            let row = (py * self.width) as usize;
+            let pyf = py as f32 + 0.5;
+            for px in x0..x1 {
+                let pxf = px as f32 + 0.5;
+                let d = sd_rounded_rect(pxf, pyf, cx, cy, hx, hy, r);
+                let cov = 0.5 - ((d + 0.38).abs() - 0.42);
+                if cov > 0.0 {
+                    let gx = sd_rounded_rect(pxf + eps, pyf, cx, cy, hx, hy, r)
+                        - sd_rounded_rect(pxf - eps, pyf, cx, cy, hx, hy, r);
+                    let gy = sd_rounded_rect(pxf, pyf + eps, cx, cy, hx, hy, r)
+                        - sd_rounded_rect(pxf, pyf - eps, cx, cy, hx, hy, r);
+                    let glen = (gx * gx + gy * gy).sqrt().max(0.0001);
+                    let nx = gx / glen;
+                    let ny = gy / glen;
+
+                    let sx = win_x as f32 + pxf - nx * 7.0;
+                    let sy = win_y as f32 + pyf - ny * 7.0;
+                    let (br, bgc, bb) = bg.sample_rgb(sx, sy);
+                    let luma = (0.2126 * br + 0.7152 * bgc + 0.0722 * bb) / 255.0;
+
+                    let top_lit = ((-ny).max(0.0)).powf(1.4) * 0.85
+                        + ((-nx * 0.60 - ny * 0.80).max(0.0)).powf(1.6) * 0.45;
+                    let bot_lit = ((ny).max(0.0)).powf(1.8) * 0.42;
+                    let catch = (top_lit + bot_lit).min(1.0);
+
+                    let alpha = (14.0 + (34.0 + 36.0 * luma) * catch)
+                        .round()
+                        .clamp(0.0, 84.0) as u8;
+                    let rr = (br * 0.40 + 244.0 * 0.60).round().clamp(0.0, 255.0) as u8;
+                    let rg = (bgc * 0.40 + 250.0 * 0.60).round().clamp(0.0, 255.0) as u8;
+                    let rb = (bb * 0.40 + 255.0 * 0.60).round().clamp(0.0, 255.0) as u8;
+                    let idx = row + px as usize;
+                    self.pixels[idx] = blend_pixel(self.pixels[idx], Rgba::new(rr, rg, rb, alpha), cov);
                 }
             }
         }
@@ -878,37 +1105,48 @@ impl Canvas {
                 let sy = win_y as f32 + pyf;
                 let edge = (-d).max(0.0);
 
-                // True spherical Liquid Glass meniscus refraction + diagonal Fresnel rim
-                let (mut gr, mut gg, mut gb, rim_fresnel) = if edge < lens_band && dist > 0.001 {
+                // True spherical Yadokari Liquid Glass meniscus refraction + whisper depth
+                let (mut gr, mut gg, mut gb, rim_caustic, inner_dip) = if edge < lens_band && dist > 0.001 {
                     let nx = dx / dist;
                     let ny = dy / dist;
                     let norm_e = 1.0 - edge / lens_band;
-                    let curve = norm_e * norm_e * norm_e;
-                    let refract = curve * 14.0;
-                    let disp = curve * 1.2;
+                    let curve = norm_e.powf(2.35);
+                    let refract = curve * 16.5;
+                    let disp = curve * 1.3;
                     let (r_s, _, _) =
                         bg.sample_rgb(sx - nx * (refract + disp), sy - ny * (refract + disp));
                     let (_, g_s, _) = bg.sample_rgb(sx - nx * refract, sy - ny * refract);
                     let (_, _, b_s) =
                         bg.sample_rgb(sx - nx * (refract - disp), sy - ny * (refract - disp));
-                    let diag = (nx * -0.707 + ny * -0.707).abs();
-                    let fresnel = norm_e.powf(2.6) * (0.14 + 0.30 * diag);
-                    (r_s, g_s, b_s, fresnel)
+                    let top_left = (-nx * 0.55 - ny * 0.83).max(0.0);
+                    let caustic = norm_e.powf(5.2) * (0.025 + 0.065 * top_left);
+                    let dip = if edge > 1.2 && edge < 4.8 {
+                        let k = 1.0 - ((edge - 2.7).abs() / 2.1).clamp(0.0, 1.0);
+                        k * 0.075
+                    } else {
+                        0.0
+                    };
+                    (r_s, g_s, b_s, caustic, dip)
                 } else {
                     let (r_s, g_s, b_s) = bg.sample_rgb(sx, sy);
-                    (r_s, g_s, b_s, 0.0)
+                    (r_s, g_s, b_s, 0.0, 0.0)
                 };
 
-                // Clear crystal tint (ZERO milky grey fog!)
                 gr = gr * (1.0 - tint_a) + tint_eff.r as f32 * tint_a;
                 gg = gg * (1.0 - tint_a) + tint_eff.g as f32 * tint_a;
                 gb = gb * (1.0 - tint_a) + tint_eff.b as f32 * tint_a;
 
-                let tot_spec = (top_sheen + rim_fresnel).min(0.62);
+                if inner_dip > 0.0 {
+                    gr *= 1.0 - inner_dip;
+                    gg *= 1.0 - inner_dip;
+                    gb *= 1.0 - inner_dip;
+                }
+
+                let tot_spec = (top_sheen * 0.60 + rim_caustic).min(0.26);
                 if tot_spec > 0.0 {
-                    gr = gr * (1.0 - tot_spec) + 255.0 * tot_spec;
-                    gg = gg * (1.0 - tot_spec) + 252.0 * tot_spec;
-                    gb = gb * (1.0 - tot_spec) + 248.0 * tot_spec;
+                    gr = gr * (1.0 - tot_spec) + 244.0 * tot_spec;
+                    gg = gg * (1.0 - tot_spec) + 250.0 * tot_spec;
+                    gb = gb * (1.0 - tot_spec) + 255.0 * tot_spec;
                 }
 
                 let glass_px = Rgba::new(
@@ -922,6 +1160,7 @@ impl Canvas {
         }
 
         if border.a > 0 {
+            let rim_scale = (border.a as f32 / 52.0).clamp(0.45, 1.35);
             for py in y0..y1 {
                 let row = (py * self.width) as usize;
                 let pyf = py as f32 + 0.5;
@@ -931,13 +1170,26 @@ impl Canvas {
                     let dx = pxf - cx;
                     let dist = (dx * dx + dy * dy).sqrt();
                     let d = dist - r;
-                    let cov = 0.5 - ((d + 0.45).abs() - 0.5);
+                    let cov = 0.5 - ((d + 0.38).abs() - 0.42);
                     if cov > 0.0 && dist > 0.001 {
-                        let diag = ((dx / dist + dy / dist) * 0.5).abs().clamp(0.0, 1.0);
-                        let alpha = ((border.a as f32) * (0.28 + 0.95 * diag)).clamp(0.0, 210.0) as u8;
+                        let nx = dx / dist;
+                        let ny = dy / dist;
+                        let sx = win_x as f32 + pxf - nx * 5.0;
+                        let sy = win_y as f32 + pyf - ny * 5.0;
+                        let (br, bgc, bb) = bg.sample_rgb(sx, sy);
+                        let luma = (0.2126 * br + 0.7152 * bgc + 0.0722 * bb) / 255.0;
+                        let top_left = ((-nx * 0.52 - ny * 0.85).max(0.0)).powf(1.55);
+                        let bot_right = ((nx * 0.45 + ny * 0.89).max(0.0)).powf(2.1) * 0.38;
+                        let catch = (top_left + bot_right).min(1.0);
+                        let alpha = ((18.0 + (38.0 + 32.0 * luma) * catch) * rim_scale)
+                            .round()
+                            .clamp(0.0, 92.0) as u8;
+                        let rr = (br * 0.38 + 244.0 * 0.62).round().clamp(0.0, 255.0) as u8;
+                        let rg = (bgc * 0.38 + 250.0 * 0.62).round().clamp(0.0, 255.0) as u8;
+                        let rb = (bb * 0.38 + 255.0 * 0.62).round().clamp(0.0, 255.0) as u8;
                         let idx = row + px as usize;
                         self.pixels[idx] =
-                            blend_pixel(self.pixels[idx], Rgba::new(255, 253, 250, alpha), cov);
+                            blend_pixel(self.pixels[idx], Rgba::new(rr, rg, rb, alpha), cov);
                     }
                 }
             }
@@ -1091,17 +1343,17 @@ impl Canvas {
             }
         }
 
-        // Subtle dark-glass bottom & side specular hairline rim when expanded
+        // Soften expanded Notch bottom hairline so it feels expensive & integrated (no bright outline)
         if t > 0.08 {
-            let rim_a = (44.0 * t).round() as u8;
+            let rim_a = (36.0 * t).round() as u8;
             self.stroke_rounded_rect(
                 left + 0.5,
                 -bot_r,
                 body_w - 1.0,
                 body_h + bot_r - 0.5,
                 bot_r,
-                1.0,
-                Rgba::new(255, 255, 255, rim_a),
+                0.9,
+                Rgba::new(225, 242, 255, rim_a),
             );
         }
     }
@@ -1713,7 +1965,7 @@ impl Canvas {
             size,
             weight,
             align,
-            Rgba::new(0, 0, 0, 145),
+            Rgba::new(0, 0, 0, 68),
         );
         self.draw_text(text, x, y, w, h, size, weight, align, color);
     }
@@ -1733,33 +1985,105 @@ impl Canvas {
         if w <= 0 || h <= 0 || text.is_empty() {
             return;
         }
-        unsafe {
-            let hdc = CreateCompatibleDC(None);
-            if hdc.0.is_null() {
-                return;
-            }
-            let bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: w,
-                    biHeight: -h,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-            let hbmp: HBITMAP =
-                match CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
-                    Ok(b) if !b.0.is_null() && !bits.is_null() => b,
-                    _ => {
-                        let _ = DeleteDC(hdc);
-                        return;
+        // 2x Supersampled Grayscale AA + Apple CoreText stem-darkening curve (`cov.powf(0.82)`)
+        // using a cached thread-local GDI DIBSection for ultra-crisp macOS SF Pro / Inter glyphs!
+        struct TextScratch {
+            hdc: HDC,
+            hbmp: HBITMAP,
+            old_bmp: HGDIOBJ,
+            bits: *mut u32,
+            cap_w: i32,
+            cap_h: i32,
+            font_wide: Vec<u16>,
+        }
+        impl Drop for TextScratch {
+            fn drop(&mut self) {
+                unsafe {
+                    if !self.hdc.0.is_null() {
+                        if !self.hbmp.0.is_null() {
+                            let _ = SelectObject(self.hdc, self.old_bmp);
+                            let _ = DeleteObject(self.hbmp);
+                        }
+                        let _ = DeleteDC(self.hdc);
                     }
+                }
+            }
+        }
+        thread_local! {
+            static TEXT_SCRATCH: std::cell::RefCell<Option<TextScratch>> = const { std::cell::RefCell::new(None) };
+        }
+
+        let sw2 = (w * 2).max(2);
+        let sh2 = (h * 2).max(2);
+        // Slightly fuller macOS point-to-pixel optical scale (+1px at 2x = +0.5px em lift)
+        let em2 = (size * 2 + 1).max(12);
+
+        TEXT_SCRATCH.with(|cell| unsafe {
+            let mut slot = cell.borrow_mut();
+            if slot.is_none() {
+                let hdc = CreateCompatibleDC(None);
+                if hdc.0.is_null() {
+                    return;
+                }
+                let _ = SetBkColor(hdc, COLORREF(0x000000));
+                let _ = SetTextColor(hdc, COLORREF(0xFFFFFF));
+                let font_wide: Vec<u16> = OsStr::new(crate::theme::ui_font_family())
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                *slot = Some(TextScratch {
+                    hdc,
+                    hbmp: HBITMAP::default(),
+                    old_bmp: HGDIOBJ::default(),
+                    bits: std::ptr::null_mut(),
+                    cap_w: 0,
+                    cap_h: 0,
+                    font_wide,
+                });
+            }
+            let sc = slot.as_mut().unwrap();
+            if sc.cap_w < sw2 || sc.cap_h < sh2 || sc.bits.is_null() {
+                let nw = sw2.max(sc.cap_w).max(512);
+                let nh = sh2.max(sc.cap_h).max(96);
+                let bmi = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: nw,
+                        biHeight: -nh,
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB.0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
                 };
-            let old_bmp = SelectObject(hdc, hbmp);
+                let mut new_bits: *mut std::ffi::c_void = std::ptr::null_mut();
+                let Ok(new_bmp) =
+                    CreateDIBSection(sc.hdc, &bmi, DIB_RGB_COLORS, &mut new_bits, None, 0)
+                else {
+                    return;
+                };
+                if new_bmp.0.is_null() || new_bits.is_null() {
+                    return;
+                }
+                let prev = SelectObject(sc.hdc, new_bmp);
+                if !sc.hbmp.0.is_null() {
+                    let _ = DeleteObject(sc.hbmp);
+                } else {
+                    sc.old_bmp = prev;
+                }
+                sc.hbmp = new_bmp;
+                sc.bits = new_bits as *mut u32;
+                sc.cap_w = nw;
+                sc.cap_h = nh;
+            }
+
+            let stride = sc.cap_w as usize;
+            let buf = std::slice::from_raw_parts_mut(sc.bits, stride * (sh2 as usize));
+            for r_i in 0..(sh2 as usize) {
+                let row_start = r_i * stride;
+                buf[row_start..row_start + (sw2 as usize)].fill(0);
+            }
 
             let fw = match weight {
                 3 => FW_BOLD.0,
@@ -1767,12 +2091,8 @@ impl Canvas {
                 1 => FW_MEDIUM.0,
                 _ => FW_NORMAL.0,
             };
-            let font_name: Vec<u16> = OsStr::new(crate::theme::ui_font_family())
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect();
             let hfont: HFONT = CreateFontW(
-                -size,
+                -em2,
                 0,
                 0,
                 0,
@@ -1783,21 +2103,18 @@ impl Canvas {
                 DEFAULT_CHARSET.0 as u32,
                 OUT_TT_PRECIS.0 as u32,
                 0,
-                CLEARTYPE_QUALITY.0 as u32,
+                ANTIALIASED_QUALITY.0 as u32,
                 (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
-                windows::core::PCWSTR(font_name.as_ptr()),
+                windows::core::PCWSTR(sc.font_wide.as_ptr()),
             );
-            let old_font = SelectObject(hdc, hfont);
-
-            let _ = SetBkColor(hdc, COLORREF(0x000000));
-            let _ = SetTextColor(hdc, COLORREF(0xFFFFFF));
+            let old_font = SelectObject(sc.hdc, hfont);
 
             let mut wide: Vec<u16> = OsStr::new(text).encode_wide().collect();
             let mut rc = RECT {
                 left: 0,
                 top: 0,
-                right: w,
-                bottom: h,
+                right: sw2,
+                bottom: sh2,
             };
             let aflag = match align {
                 1 => DT_CENTER,
@@ -1805,39 +2122,39 @@ impl Canvas {
                 _ => DT_LEFT,
             };
             let flags = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX | aflag;
-            let _ = DrawTextW(hdc, &mut wide, &mut rc, flags);
+            let _ = DrawTextW(sc.hdc, &mut wide, &mut rc, flags);
 
-            let mask_slice = std::slice::from_raw_parts(bits as *const u32, (w * h) as usize);
             for row in 0..h {
                 let dy = y + row;
                 if dy < 0 || dy >= self.height {
                     continue;
                 }
-                let src_row = (row * w) as usize;
+                let r0 = (row * 2) as usize * stride;
+                let r1 = r0 + stride;
                 let dst_row = (dy * self.width) as usize;
                 for col in 0..w {
                     let dx = x + col;
                     if dx < 0 || dx >= self.width {
                         continue;
                     }
-                    let px = mask_slice[src_row + col as usize];
-                    let r = ((px >> 16) & 0xFF) as f32;
-                    let g = ((px >> 8) & 0xFF) as f32;
-                    let b = (px & 0xFF) as f32;
-                    let lum = (r * 0.299 + g * 0.587 + b * 0.114) / 255.0;
-                    if lum > 0.01 {
+                    let c0 = (col * 2) as usize;
+                    let ssum = (buf[r0 + c0] & 0xFF)
+                        + (buf[r0 + c0 + 1] & 0xFF)
+                        + (buf[r1 + c0] & 0xFF)
+                        + (buf[r1 + c0 + 1] & 0xFF);
+                    if ssum > 6 {
+                        // Apple CoreText Retina stem-darkening curve: creamy, crisp macOS weight!
+                        let raw_cov = (ssum as f32) * (1.0 / 1020.0);
+                        let cov = raw_cov.powf(0.82);
                         let di = dst_row + dx as usize;
-                        self.pixels[di] = blend_pixel(self.pixels[di], color, lum);
+                        self.pixels[di] = blend_pixel(self.pixels[di], color, cov);
                     }
                 }
             }
 
-            let _ = SelectObject(hdc, old_font);
+            let _ = SelectObject(sc.hdc, old_font);
             let _ = DeleteObject(hfont);
-            let _ = SelectObject(hdc, old_bmp);
-            let _ = DeleteObject(hbmp);
-            let _ = DeleteDC(hdc);
-        }
+        });
     }
 
     pub fn present_alpha(&self, hwnd: HWND, win_x: i32, win_y: i32, master_alpha: u8) {

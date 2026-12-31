@@ -27,6 +27,7 @@ pub enum TopPopoverKind {
     Bluetooth { anchor_x: i32 },
     Sound { anchor_x: i32 },
     Battery { anchor_x: i32 },
+    Notifications,
 }
 
 impl TopPopoverKind {
@@ -54,6 +55,10 @@ pub enum PopoverHit {
     SoundOutput(usize),
     SoundSettings,
     BatterySettings,
+    NotifDismiss(usize),
+    NotifCalendar,
+    NotifOpenWin,
+    NotifPrivacy,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -116,6 +121,13 @@ pub enum AudioKind {
     Speakers,
 }
 
+#[derive(Clone)]
+pub struct NotifRow {
+    pub id: u32,
+    pub app: String,
+    pub text: String,
+}
+
 #[derive(Clone, Default)]
 pub struct PopoverData {
     pub wifi_networks: Vec<WifiNetwork>,
@@ -125,6 +137,8 @@ pub struct PopoverData {
     pub audio_outputs: Vec<AudioEndpoint>,
     pub audio_loaded: bool,
     pub tray_apps: Vec<TrayAppInfo>,
+    pub notifs: Vec<NotifRow>,
+    pub notifs_accessible: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -221,8 +235,76 @@ impl TopPopoverState {
                     d.audio_loaded = true;
                 }
             }
-            TopPopoverKind::Battery { .. } | TopPopoverKind::None => {}
+            TopPopoverKind::Battery { .. } | TopPopoverKind::Notifications | TopPopoverKind::None => {}
         }
+    }
+
+    pub fn set_notifs(&self, feed: &crate::notch::NotifFeed) {
+        if let Ok(mut d) = self.data.lock() {
+            d.notifs_accessible = feed.access_note.is_none();
+            d.notifs = feed
+                .items
+                .iter()
+                .take(4)
+                .map(|it| {
+                    let text_clean: String = it
+                        .text
+                        .chars()
+                        .filter(|&ch| ch.is_ascii() || ('\u{00C0}'..='\u{024F}').contains(&ch) || matches!(ch, '·' | '—' | '–' | '•' | '…' | '’' | '‘' | '“' | '”'))
+                        .collect::<String>()
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    NotifRow {
+                        id: it.id,
+                        app: it.app.clone(),
+                        text: text_clean,
+                    }
+                })
+                .collect();
+        }
+    }
+
+    pub fn notif_id_at(&self, idx: usize) -> Option<u32> {
+        self.data
+            .lock()
+            .ok()
+            .and_then(|d| d.notifs.get(idx).map(|n| n.id))
+    }
+
+    pub fn data_sig(&self) -> String {
+        let Ok(d) = self.data.lock() else {
+            return String::new();
+        };
+        let wifi_s: String = d
+            .wifi_networks
+            .iter()
+            .take(4)
+            .map(|n| format!("{}:{}", n.ssid, n.connected as u8))
+            .collect::<Vec<_>>()
+            .join(",");
+        let bt_s: String = d
+            .bt_devices
+            .iter()
+            .take(5)
+            .map(|b| format!("{}:{}:{}", b.id, b.connected as u8, b.pending as u8))
+            .collect::<Vec<_>>()
+            .join(",");
+        let aud_s: String = d
+            .audio_outputs
+            .iter()
+            .take(4)
+            .map(|a| format!("{}:{}", a.id, a.active as u8))
+            .collect::<Vec<_>>()
+            .join(",");
+        let not_s: String = d
+            .notifs
+            .iter()
+            .take(4)
+            .map(|n| format!("{}:{}", n.id, n.text.len()))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("{}|{}|{}|{}|{}|{}", d.wifi_loaded as u8, wifi_s, bt_s, aud_s, d.notifs_accessible as u8, not_s)
     }
 
     pub fn step_anims(&mut self, dt: f32, wifi_on: bool, bt_on: bool) -> bool {
@@ -254,6 +336,16 @@ impl TopPopoverState {
         let (ax, w, h) = match self.kind {
             TopPopoverKind::None => return None,
             TopPopoverKind::Battery { anchor_x } => (anchor_x, 256, 152),
+            TopPopoverKind::Notifications => {
+                let rows = self
+                    .data
+                    .lock()
+                    .map(|d| d.notifs.len().clamp(1, 4))
+                    .unwrap_or(1) as i32;
+                let w = 316;
+                let h = 266 + rows * 52;
+                (screen_width() - w / 2 - 8, w, h)
+            }
             TopPopoverKind::Bluetooth { anchor_x } => {
                 let rows = self
                     .data
@@ -313,6 +405,33 @@ impl TopPopoverState {
                 } else {
                     PopoverHit::None
                 }
+            }
+            TopPopoverKind::Notifications => {
+                if ly >= h - 40 {
+                    return PopoverHit::NotifOpenWin;
+                }
+                if (12..=188).contains(&ly) {
+                    return PopoverHit::NotifCalendar;
+                }
+                let (accessible, count) = self
+                    .data
+                    .lock()
+                    .map(|d| (d.notifs_accessible, d.notifs.len().min(4)))
+                    .unwrap_or((true, 0));
+                if count > 0 {
+                    for i in 0..count {
+                        let ry = 216 + (i as i32) * 52;
+                        if ly >= ry && ly < ry + 46 {
+                            if lx >= w - 42 {
+                                return PopoverHit::NotifDismiss(i);
+                            }
+                            return PopoverHit::NotifOpenWin;
+                        }
+                    }
+                } else if !accessible && ly >= 216 && ly <= 262 {
+                    return PopoverHit::NotifPrivacy;
+                }
+                PopoverHit::None
             }
             TopPopoverKind::Bluetooth { .. } => {
                 if (12..=44).contains(&ly) && lx >= w - 62 {
@@ -478,13 +597,9 @@ impl TopPopoverState {
 
         let fg = theme.text_primary;
         let fg_sec = theme.text_secondary;
-        let use_sh = cfg.dark_mode;
+        // Authentic macOS popover typography: clean crisp anti-aliased glyphs (NO black 1px shadow!)
         let draw_lbl = |cv: &mut Canvas, txt: &str, x: i32, y: i32, tw: i32, th: i32, sz: i32, wt: u8, col: Rgba| {
-            if use_sh {
-                cv.draw_text_shadow(txt, x, y, tw, th, sz, wt, 0, col);
-            } else {
-                cv.draw_text(txt, x, y, tw, th, sz, wt, 0, col);
-            }
+            cv.draw_text(txt, x, y, tw, th, sz, wt, 0, col);
         };
 
         let draw_switch = |cv: &mut Canvas, x: f32, y: f32, pos: f32, hov: bool| {
@@ -556,6 +671,125 @@ impl TopPopoverState {
                     draw_hover_row(&mut c, footer_line_y + 5, 30);
                 }
                 draw_lbl(&mut c, "Battery Settings...", 16, footer_line_y + 10, w - 32, 20, 12, 1, fg);
+            }
+            TopPopoverKind::Notifications => {
+                let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+                let mon_name = match st.wMonth {
+                    1 => "January", 2 => "February", 3 => "March", 4 => "April",
+                    5 => "May", 6 => "June", 7 => "July", 8 => "August",
+                    9 => "September", 10 => "October", 11 => "November", _ => "December",
+                };
+                let wday_full = match st.wDayOfWeek {
+                    0 => "Sunday", 1 => "Monday", 2 => "Tuesday", 3 => "Wednesday",
+                    4 => "Thursday", 5 => "Friday", _ => "Saturday",
+                };
+                // Header: Month Year + weekday badge
+                let header = format!("{} {}", mon_name, st.wYear);
+                draw_lbl(&mut c, &header, 16, 14, 180, 22, 14, 3, fg);
+                draw_lbl(&mut c, wday_full, w - 108, 15, 92, 20, 11, 1, fg_sec);
+
+                // Mini Month Calendar Grid (click opens Windows Calendar)
+                let cal_hov = self.hovered == PopoverHit::NotifCalendar;
+                if cal_hov {
+                    c.fill_rounded_rect(10.0, 40.0, (w - 20) as f32, 142.0, 12.0, Rgba::new(255, 255, 255, 16));
+                }
+                let hdrs = ["S", "M", "T", "W", "T", "F", "S"];
+                let cell_w = (w - 32) / 7;
+                for (i, hd) in hdrs.iter().enumerate() {
+                    c.draw_text(hd, 16 + i as i32 * cell_w, 42, cell_w, 16, 10, 2, 1, fg_sec);
+                }
+                let days_in_month = match st.wMonth {
+                    1 | 3 | 5 | 7 | 8 | 10 | 12 => 31u32,
+                    4 | 6 | 9 | 11 => 30,
+                    2 => {
+                        let y = st.wYear as u32;
+                        if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 { 29 } else { 28 }
+                    }
+                    _ => 30,
+                };
+                let first_dow = ((st.wDayOfWeek as i32) - ((st.wDay as i32 - 1) % 7)).rem_euclid(7) as u32;
+                let mut col = first_dow;
+                let mut row_i = 0i32;
+                for day in 1..=days_in_month {
+                    if row_i >= 6 {
+                        break;
+                    }
+                    let dx = 16 + col as i32 * cell_w;
+                    let dy = 60 + row_i * 20;
+                    let is_today = day == st.wDay as u32;
+                    if is_today {
+                        c.fill_circle(dx as f32 + cell_w as f32 * 0.5, dy as f32 + 10.0, 9.5, theme.accent);
+                    }
+                    let ds = day.to_string();
+                    c.draw_text(
+                        &ds,
+                        dx,
+                        dy,
+                        cell_w,
+                        20,
+                        11,
+                        if is_today { 3 } else { 1 },
+                        1,
+                        if is_today { Rgba::rgb(255, 255, 255) } else { fg },
+                    );
+                    col += 1;
+                    if col >= 7 {
+                        col = 0;
+                        row_i += 1;
+                    }
+                }
+
+                // Live System Mini Readout + Notifications Divider
+                c.fill_rect(14, 186, w - 28, 1, theme.divider);
+                let sys_stats = crate::topbar::read_sys_stats();
+                let live_lbl = format!(
+                    "Notifications  ·  RAM {}%  ·  BAT {}%",
+                    sys_stats.ram_pct, sys_stats.battery_pct
+                );
+                draw_lbl(&mut c, &live_lbl, 16, 193, w - 32, 18, 11, 2, fg_sec);
+
+                if data.notifs.is_empty() {
+                    let msg = if data.notifs_accessible {
+                        "No new notifications"
+                    } else {
+                        "Enable toast access in Privacy Settings..."
+                    };
+                    let hov = !data.notifs_accessible && self.hovered == PopoverHit::NotifPrivacy;
+                    if hov {
+                        draw_hover_row(&mut c, 218, 36);
+                    }
+                    draw_lbl(&mut c, msg, 16, 224, w - 32, 24, 11, 0, fg_sec);
+                } else {
+                    for (i, n) in data.notifs.iter().take(4).enumerate() {
+                        let ry = 216 + (i as i32) * 52;
+                        let card_bg = if cfg.dark_mode {
+                            Rgba::new(255, 255, 255, 22)
+                        } else {
+                            Rgba::new(255, 255, 255, 110)
+                        };
+                        c.fill_rounded_rect(12.0, ry as f32, (w - 24) as f32, 46.0, 12.0, card_bg);
+                        c.stroke_rounded_rect(12.0, ry as f32, (w - 24) as f32, 46.0, 12.0, 0.8, Rgba::new(240, 248, 255, 22));
+                        c.fill_circle(24.0, (ry + 16) as f32, 3.2, theme.accent);
+                        let app_short = truncate_str(&n.app, 28);
+                        let txt_short = truncate_str(&n.text, 38);
+                        draw_lbl(&mut c, &app_short, 34, ry + 6, w - 78, 16, 10, 2, fg_sec);
+                        draw_lbl(&mut c, &txt_short, 20, ry + 23, w - 62, 18, 11, 1, fg);
+                        let x_hov = self.hovered == PopoverHit::NotifDismiss(i);
+                        let x_bg = if x_hov {
+                            Rgba::new(255, 69, 58, 180)
+                        } else {
+                            Rgba::new(255, 255, 255, 36)
+                        };
+                        c.fill_circle((w - 28) as f32, (ry + 23) as f32, 9.5, x_bg);
+                        c.draw_text("×", w - 38, ry + 13, 20, 20, 12, 2, 1, Rgba::rgb(255, 255, 255));
+                    }
+                }
+
+                c.fill_rect(14, footer_line_y, w - 28, 1, theme.divider);
+                if self.hovered == PopoverHit::NotifOpenWin {
+                    draw_hover_row(&mut c, footer_line_y + 5, 30);
+                }
+                draw_lbl(&mut c, "Notification Center (Win+N)...", 16, footer_line_y + 10, w - 32, 20, 12, 1, fg);
             }
             TopPopoverKind::Bluetooth { .. } => {
                 draw_lbl(&mut c, "Bluetooth", 16, 15, 160, 22, 13, 3, fg);

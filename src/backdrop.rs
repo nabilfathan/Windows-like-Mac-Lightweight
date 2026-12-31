@@ -150,6 +150,32 @@ impl BackdropBuffer {
         }
     }
 
+    /// Razor-clear optical crystal backdrop for the Yadokari-style Liquid Glass Dock slab:
+    /// silky 1px optical polish at default tint so wallpaper lines stay crisp, smooth, and
+    /// visibly bend through the curved outer meniscus lens without raw pixel grain.
+    pub fn from_raw_dock_crystal(raw: &RawWallpaper, glass_tint: f32) -> BackdropBuffer {
+        let mut pixels = raw.pixels.clone();
+        let t = glass_tint.clamp(0.0, 1.0);
+        let r = if t <= 0.35 {
+            1
+        } else {
+            (1.0 + ((t - 0.35) / 0.65) * 3.0).round() as i32
+        };
+        let mut temp = vec![0xFF00_0000u32; pixels.len()];
+        box_blur_h(&pixels, &mut temp, raw.width, raw.height, r);
+        box_blur_v(&temp, &mut pixels, raw.width, raw.height, r);
+        boost_vibrancy(&mut pixels, 1.22 - t * 0.12);
+        BackdropBuffer {
+            width: raw.width,
+            height: raw.height,
+            origin_x: 0,
+            origin_y: 0,
+            scale: 2.0,
+            version: next_backdrop_version(),
+            pixels,
+        }
+    }
+
     pub fn capture_wallpaper_tinted(
         screen_w: i32,
         screen_h: i32,
@@ -172,9 +198,137 @@ impl BackdropBuffer {
         h: i32,
         glass_tint: f32,
     ) -> Option<BackdropBuffer> {
-        let r = glass_blur_radius(glass_tint, false);
-        let vib = 1.44 - glass_tint.clamp(0.0, 1.0) * 0.24;
+        // Yadokari Control Center satin liquid crystal: dissolves sharp background text letters
+        // while keeping luminous colors, gradients, and curved edge meniscus refraction vivid!
+        let t = glass_tint.clamp(0.0, 1.0);
+        let r = (2.0 + t * 3.0).round() as i32;
+        let vib = 1.26 - t * 0.14;
         Self::capture_screen_region_blur(x, y, w, h, r, vib)
+    }
+
+    pub fn capture_screen_region_popover_tinted(
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        glass_tint: f32,
+    ) -> Option<BackdropBuffer> {
+        // Yadokari Popover & Dropdown Menu velvet satin glass (exact `Wi-Fi` & `Menus` reference!)
+        let t = glass_tint.clamp(0.0, 1.0);
+        let r = (3.0 + t * 4.0).round() as i32;
+        let vib = 1.24 - t * 0.14;
+        Self::capture_screen_region_blur(x, y, w, h, r, vib)
+    }
+
+    /// Ultra-light single-pass box blur capture (keeps wallpaper/window curves sharply
+    /// recognizable through crystal Liquid Glass panels without flat muddy smearing).
+    pub fn capture_screen_region_single_pass(
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        radius: i32,
+        vibrancy: f32,
+    ) -> Option<BackdropBuffer> {
+        let sw = crate::appbar::screen_width();
+        let sh = crate::appbar::screen_height();
+        let pad = 40;
+        let cap_x = (x - pad).clamp(0, sw.saturating_sub(1));
+        let cap_y = (y - pad).clamp(0, sh.saturating_sub(1));
+        let cap_r = (x + w + pad).clamp(cap_x + 1, sw);
+        let cap_b = (y + h + pad).clamp(cap_y + 1, sh);
+        let cap_w = (cap_r - cap_x).max(2);
+        let cap_h = (cap_b - cap_y).max(2);
+
+        unsafe {
+            let hdc_screen = GetDC(None);
+            if hdc_screen.0.is_null() {
+                return None;
+            }
+            let hdc_mem = CreateCompatibleDC(hdc_screen);
+            if hdc_mem.0.is_null() {
+                let _ = ReleaseDC(None, hdc_screen);
+                return None;
+            }
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: cap_w,
+                    biHeight: -cap_h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+            let hbmp = match CreateDIBSection(hdc_screen, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+                Ok(b) => b,
+                Err(_) => {
+                    let _ = DeleteDC(hdc_mem);
+                    let _ = ReleaseDC(None, hdc_screen);
+                    return None;
+                }
+            };
+            let old = SelectObject(hdc_mem, hbmp);
+            let ok = BitBlt(hdc_mem, 0, 0, cap_w, cap_h, hdc_screen, cap_x, cap_y, SRCCOPY).is_ok();
+            let result = if ok && !bits.is_null() {
+                let full = std::slice::from_raw_parts(bits as *const u32, (cap_w * cap_h) as usize);
+                let dw = (cap_w / 2).max(1);
+                let dh = (cap_h / 2).max(1);
+                let mut down = vec![0xFF00_0000u32; (dw * dh) as usize];
+                for py in 0..dh {
+                    let sy0 = (py * 2) as usize;
+                    let sy1 = (sy0 + 1).min(cap_h as usize - 1);
+                    let drow = (py * dw) as usize;
+                    for px in 0..dw {
+                        let sx0 = (px * 2) as usize;
+                        let sx1 = (sx0 + 1).min(cap_w as usize - 1);
+                        let p00 = full[sy0 * cap_w as usize + sx0];
+                        let p10 = full[sy0 * cap_w as usize + sx1];
+                        let p01 = full[sy1 * cap_w as usize + sx0];
+                        let p11 = full[sy1 * cap_w as usize + sx1];
+                        let r = (((p00 >> 16) & 0xFF)
+                            + ((p10 >> 16) & 0xFF)
+                            + ((p01 >> 16) & 0xFF)
+                            + ((p11 >> 16) & 0xFF)
+                            + 2)
+                            / 4;
+                        let g = (((p00 >> 8) & 0xFF)
+                            + ((p10 >> 8) & 0xFF)
+                            + ((p01 >> 8) & 0xFF)
+                            + ((p11 >> 8) & 0xFF)
+                            + 2)
+                            / 4;
+                        let b = ((p00 & 0xFF) + (p10 & 0xFF) + (p01 & 0xFF) + (p11 & 0xFF) + 2) / 4;
+                        down[drow + px as usize] = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+                    }
+                }
+                if radius > 0 {
+                    let mut temp = vec![0xFF00_0000u32; down.len()];
+                    box_blur_h(&down, &mut temp, dw, dh, radius);
+                    box_blur_v(&temp, &mut down, dw, dh, radius);
+                }
+                boost_vibrancy(&mut down, vibrancy);
+                Some(BackdropBuffer {
+                    width: dw,
+                    height: dh,
+                    origin_x: cap_x,
+                    origin_y: cap_y,
+                    scale: 2.0,
+                    version: next_backdrop_version(),
+                    pixels: down,
+                })
+            } else {
+                None
+            };
+            let _ = SelectObject(hdc_mem, old);
+            let _ = DeleteObject(hbmp);
+            let _ = DeleteDC(hdc_mem);
+            let _ = ReleaseDC(None, hdc_screen);
+            result
+        }
     }
 
     /// Capture the live screen region behind Settings & Dropdown Menus.
