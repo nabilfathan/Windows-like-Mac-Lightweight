@@ -537,10 +537,10 @@ impl Canvas {
         sheen: Rgba,
         border: Rgba,
         shadow: Rgba,
-        _dark_mode: bool,
+        dark_mode: bool,
     ) {
         let Some(bg) = backdrop else {
-            self.draw_liquid_glass_themed(x, y, w, h, r, tint, sheen, border, shadow);
+            self.draw_gpu_glass_panel_overlay(x, y, w, h, r, tint, sheen, border, shadow, dark_mode);
             return;
         };
 
@@ -721,22 +721,7 @@ impl Canvas {
         shadow: Rgba,
     ) {
         let Some(bg) = backdrop else {
-            let fallback_tint = if dark_mode {
-                Rgba::new(14, 18, 28, 92)
-            } else {
-                Rgba::new(235, 244, 255, 42)
-            };
-            self.draw_liquid_glass_themed(
-                x,
-                y,
-                w,
-                h,
-                r,
-                fallback_tint,
-                Rgba::new(255, 255, 255, 36),
-                Rgba::new(235, 248, 255, 130),
-                shadow,
-            );
+            self.draw_yadokari_dock_gpu_overlay(x, y, w, h, r, dark_mode, shadow);
             return;
         };
 
@@ -1037,7 +1022,7 @@ impl Canvas {
         tint: Rgba,
         border: Rgba,
         shadow: Rgba,
-        _dark_mode: bool,
+        dark_mode: bool,
     ) {
         if active {
             let wide_sh = Rgba::new(shadow.r, shadow.g, shadow.b, shadow.a / 2);
@@ -1052,7 +1037,7 @@ impl Canvas {
             return;
         }
         let Some(bg) = backdrop else {
-            self.draw_glass_circle(cx, cy, r, false, hovered, tint, border, shadow);
+            self.draw_gpu_glass_circle_overlay(cx, cy, r, hovered, tint, border, shadow, dark_mode);
             return;
         };
 
@@ -1192,6 +1177,368 @@ impl Canvas {
                             blend_pixel(self.pixels[idx], Rgba::new(rr, rg, rb, alpha), cov);
                     }
                 }
+            }
+        }
+    }
+
+    /// Transparent foreground optical glass finish rendered ON TOP OF live GPU `HostBackdropBrush`.
+    /// Draws outside-only ambient shadow (never muddies glass interior!), translucent Liquid Glass
+    /// veil, whisper top sheen + inner thickness depth, and luxury low-contrast directional bevel rim.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_gpu_glass_panel_overlay(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        r: f32,
+        tint: Rgba,
+        sheen: Rgba,
+        border: Rgba,
+        shadow: Rgba,
+        dark_mode: bool,
+    ) {
+        let hx = w * 0.5;
+        let hy = h * 0.5;
+        let cx = x + hx;
+        let cy = y + hy;
+        let eps = 0.75f32;
+
+        // Veil opacity calibrated so live GPU Backdrop (GaussianBlur + Saturation) shines vibrantly
+        let veil_a = if dark_mode {
+            (tint.a as f32 * 0.65).clamp(32.0, 76.0)
+        } else {
+            (tint.a as f32 * 0.85).clamp(76.0, 142.0)
+        };
+        let veil_col = Rgba::new(tint.r, tint.g, tint.b, veil_a.round() as u8);
+        let sheen_max = (sheen.a as f32 * if dark_mode { 0.72 } else { 0.92 }).clamp(10.0, 38.0);
+        // Only paint outside drop shadow when the Canvas has enough transparent margin around the
+        // rounded panel; otherwise tight-fit popovers/menus would clip the shadow into square corners!
+        let has_shadow_margin = x >= 8.0
+            && y >= 4.0
+            && (self.width as f32 - (x + w)) >= 8.0
+            && (self.height as f32 - (y + h)) >= 11.0;
+        let sh_base_a = if has_shadow_margin {
+            (shadow.a as f32 / 255.0).clamp(0.0, 0.45)
+        } else {
+            0.0
+        };
+        let rim_scale = if border.a > 0 {
+            (border.a as f32 / 52.0).clamp(0.45, 1.30)
+        } else {
+            0.0
+        };
+
+        let pad_x = if has_shadow_margin { 8.0 } else { 1.5 };
+        let pad_top = if has_shadow_margin { 3.0 } else { 1.5 };
+        let pad_bot = if has_shadow_margin { 11.0 } else { 1.5 };
+        let x0 = (x - pad_x).floor().max(0.0) as i32;
+        let y0 = (y - pad_top).floor().max(0.0) as i32;
+        let x1 = (x + w + pad_x).ceil().min(self.width as f32) as i32;
+        let y1 = (y + h + pad_bot).ceil().min(self.height as f32) as i32;
+
+        for py in y0..y1 {
+            let row = (py * self.width) as usize;
+            let pyf = py as f32 + 0.5;
+            let vt = ((pyf - y) / h.max(1.0)).clamp(0.0, 1.0);
+            let top_sheen_a = if vt < 0.28 {
+                let k = 1.0 - vt / 0.28;
+                sheen_max * k * k
+            } else {
+                0.0
+            };
+            let bot_bounce_a = if vt > 0.80 {
+                let k = (vt - 0.80) / 0.20;
+                11.0 * k * k
+            } else {
+                0.0
+            };
+
+            for px in x0..x1 {
+                let pxf = px as f32 + 0.5;
+                let d = sd_rounded_rect(pxf, pyf, cx, cy, hx, hy, r);
+                let idx = row + px as usize;
+
+                // Outside-only ambient drop shadow (never darkens crystal glass interior!)
+                if d > -0.5 && sh_base_a > 0.005 {
+                    let out_mask = (d + 0.5).clamp(0.0, 1.0);
+                    let d_tight = sd_rounded_rect(pxf, pyf - 2.0, cx, cy, hx, hy, r).max(0.0);
+                    let d_wide = sd_rounded_rect(pxf, pyf - 4.5, cx, cy, hx + 1.0, hy, r + 1.0).max(0.0);
+                    let s1 = (1.0 - (d_tight / 5.5).min(1.0)).powf(2.1) * sh_base_a;
+                    let s2 = (1.0 - (d_wide / 9.5).min(1.0)).powf(2.3) * (sh_base_a * 0.45);
+                    let sa = ((s1 + s2) * out_mask * 255.0).round().clamp(0.0, 110.0) as u8;
+                    if sa > 0 {
+                        self.pixels[idx] =
+                            blend_pixel(self.pixels[idx], Rgba::new(shadow.r, shadow.g, shadow.b, sa), 1.0);
+                    }
+                }
+
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                if cov <= 0.001 {
+                    continue;
+                }
+
+                // 1. Translucent frosted veil
+                let mut dst = blend_pixel(self.pixels[idx], veil_col, cov);
+
+                // 2. Subtle inner optical thickness dip near edge (1.2..4.6px)
+                let edge = (-d).max(0.0);
+                if edge > 1.1 && edge < 4.6 {
+                    let k = 1.0 - ((edge - 2.6).abs() / 1.9).clamp(0.0, 1.0);
+                    let dip_a = (k * if dark_mode { 14.0 } else { 8.0 }).round() as u8;
+                    if dip_a > 0 {
+                        dst = blend_pixel(dst, Rgba::new(4, 8, 14, dip_a), cov);
+                    }
+                }
+
+                // 3. Soft top optical sheen + bottom subtle bounce
+                let spec_a = (top_sheen_a + bot_bounce_a).round().clamp(0.0, 46.0) as u8;
+                if spec_a > 0 {
+                    dst = blend_pixel(dst, Rgba::new(246, 251, 255, spec_a), cov);
+                }
+
+                // 4. Luxury low-contrast directional specular bevel rim
+                if rim_scale > 0.0 {
+                    let rim_cov = 0.5 - ((d + 0.40).abs() - 0.44);
+                    if rim_cov > 0.0 {
+                        let gx = sd_rounded_rect(pxf + eps, pyf, cx, cy, hx, hy, r)
+                            - sd_rounded_rect(pxf - eps, pyf, cx, cy, hx, hy, r);
+                        let gy = sd_rounded_rect(pxf, pyf + eps, cx, cy, hx, hy, r)
+                            - sd_rounded_rect(pxf, pyf - eps, cx, cy, hx, hy, r);
+                        let glen = (gx * gx + gy * gy).sqrt().max(0.0001);
+                        let nx = gx / glen;
+                        let ny = gy / glen;
+                        let top_left = ((-nx * 0.52 - ny * 0.85).max(0.0)).powf(1.55);
+                        let bot_right = ((nx * 0.45 + ny * 0.89).max(0.0)).powf(2.1) * 0.36;
+                        let catch = (top_left + bot_right).min(1.0);
+                        let alpha = ((14.0 + 54.0 * catch) * rim_scale)
+                            .round()
+                            .clamp(0.0, 76.0) as u8;
+                        dst = blend_pixel(dst, Rgba::new(246, 251, 255, alpha), rim_cov);
+                    }
+                }
+
+                self.pixels[idx] = dst;
+            }
+        }
+    }
+
+    /// Crystal-clear Yadokari Dock optical overlay rendered ON TOP OF live GPU `HostBackdropBrush`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_yadokari_dock_gpu_overlay(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        r: f32,
+        dark_mode: bool,
+        shadow: Rgba,
+    ) {
+        let hx = w * 0.5;
+        let hy = h * 0.5;
+        let cx = x + hx;
+        let cy = y + hy;
+        let eps = 0.75f32;
+
+        // Ultra-clear crystal veil so real-time blurred desktop & windows shine sharply through!
+        let veil = if dark_mode {
+            Rgba::new(14, 20, 30, 38)
+        } else {
+            Rgba::new(240, 246, 255, 44)
+        };
+        let sh_base_a = (shadow.a as f32 / 255.0).clamp(0.0, 0.40);
+
+        let x0 = (x - 7.0).floor().max(0.0) as i32;
+        let y0 = (y - 2.0).floor().max(0.0) as i32;
+        let x1 = (x + w + 7.0).ceil().min(self.width as f32) as i32;
+        let y1 = (y + h + 7.0).ceil().min(self.height as f32) as i32;
+
+        for py in y0..y1 {
+            let row = (py * self.width) as usize;
+            let pyf = py as f32 + 0.5;
+            let vt = ((pyf - y) / h.max(1.0)).clamp(0.0, 1.0);
+            let top_glaze_a = if vt < 0.24 {
+                let k = 1.0 - vt / 0.24;
+                18.0 * k * k
+            } else {
+                0.0
+            };
+            let bot_bounce_a = if vt > 0.78 {
+                let k = (vt - 0.78) / 0.22;
+                10.0 * k * k
+            } else {
+                0.0
+            };
+
+            for px in x0..x1 {
+                let pxf = px as f32 + 0.5;
+                let d = sd_rounded_rect(pxf, pyf, cx, cy, hx, hy, r);
+                let idx = row + px as usize;
+
+                if d > -0.5 && sh_base_a > 0.005 {
+                    let out_mask = (d + 0.5).clamp(0.0, 1.0);
+                    let d_tight = sd_rounded_rect(pxf, pyf - 2.2, cx, cy, hx, hy, r).max(0.0);
+                    let d_wide = sd_rounded_rect(pxf, pyf - 5.0, cx, cy, hx + 1.0, hy, r + 1.0).max(0.0);
+                    let s1 = (1.0 - (d_tight / 5.5).min(1.0)).powf(2.1) * sh_base_a;
+                    let s2 = (1.0 - (d_wide / 9.0).min(1.0)).powf(2.3) * (sh_base_a * 0.42);
+                    let sa = ((s1 + s2) * out_mask * 255.0).round().clamp(0.0, 100.0) as u8;
+                    if sa > 0 {
+                        self.pixels[idx] =
+                            blend_pixel(self.pixels[idx], Rgba::new(shadow.r, shadow.g, shadow.b, sa), 1.0);
+                    }
+                }
+
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                if cov <= 0.001 {
+                    continue;
+                }
+
+                let mut dst = blend_pixel(self.pixels[idx], veil, cov);
+
+                // Subtle glass-slab meniscus inner depth
+                let edge = (-d).max(0.0);
+                if edge > 1.1 && edge < 5.0 {
+                    let k = 1.0 - ((edge - 2.8).abs() / 2.1).clamp(0.0, 1.0);
+                    let dip_a = (k * if dark_mode { 15.0 } else { 9.0 }).round() as u8;
+                    if dip_a > 0 {
+                        dst = blend_pixel(dst, Rgba::new(4, 8, 14, dip_a), cov);
+                    }
+                }
+
+                let spec_a = (top_glaze_a + bot_bounce_a).round().clamp(0.0, 32.0) as u8;
+                if spec_a > 0 {
+                    dst = blend_pixel(dst, Rgba::new(246, 251, 255, spec_a), cov);
+                }
+
+                // Refined low-contrast directional optical Dock rim (ZERO chalky wireframe!)
+                let rim_cov = 0.5 - ((d + 0.38).abs() - 0.42);
+                if rim_cov > 0.0 {
+                    let gx = sd_rounded_rect(pxf + eps, pyf, cx, cy, hx, hy, r)
+                        - sd_rounded_rect(pxf - eps, pyf, cx, cy, hx, hy, r);
+                    let gy = sd_rounded_rect(pxf, pyf + eps, cx, cy, hx, hy, r)
+                        - sd_rounded_rect(pxf, pyf - eps, cx, cy, hx, hy, r);
+                    let glen = (gx * gx + gy * gy).sqrt().max(0.0001);
+                    let nx = gx / glen;
+                    let ny = gy / glen;
+                    let top_lit = ((-ny).max(0.0)).powf(1.4) * 0.85
+                        + ((-nx * 0.60 - ny * 0.80).max(0.0)).powf(1.6) * 0.45;
+                    let bot_lit = ((ny).max(0.0)).powf(1.8) * 0.40;
+                    let catch = (top_lit + bot_lit).min(1.0);
+                    let alpha = (13.0 + 52.0 * catch).round().clamp(0.0, 72.0) as u8;
+                    dst = blend_pixel(dst, Rgba::new(246, 251, 255, alpha), rim_cov);
+                }
+
+                self.pixels[idx] = dst;
+            }
+        }
+    }
+
+    /// Circular GPU Liquid Glass overlay rendered ON TOP OF a circular clipped `HostBackdropBrush`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_gpu_glass_circle_overlay(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        r: f32,
+        hovered: bool,
+        tint: Rgba,
+        border: Rgba,
+        shadow: Rgba,
+        dark_mode: bool,
+    ) {
+        let base_a = if dark_mode {
+            (tint.a as f32 * 0.65).clamp(34.0, 76.0)
+        } else {
+            (tint.a as f32 * 0.85).clamp(76.0, 140.0)
+        };
+        let veil_col = if hovered {
+            Rgba::new(
+                tint.r.saturating_add(16),
+                tint.g.saturating_add(16),
+                tint.b.saturating_add(18),
+                (base_a + 18.0).clamp(0.0, 180.0) as u8,
+            )
+        } else {
+            Rgba::new(tint.r, tint.g, tint.b, base_a.round() as u8)
+        };
+        let sh_base_a = (shadow.a as f32 / 255.0).clamp(0.0, 0.42);
+        let rim_scale = if border.a > 0 {
+            (border.a as f32 / 52.0).clamp(0.45, 1.30)
+        } else {
+            0.0
+        };
+
+        let x0 = (cx - r - 7.0).floor().max(0.0) as i32;
+        let y0 = (cy - r - 3.0).floor().max(0.0) as i32;
+        let x1 = (cx + r + 7.0).ceil().min(self.width as f32) as i32;
+        let y1 = (cy + r + 10.0).ceil().min(self.height as f32) as i32;
+
+        for py in y0..y1 {
+            let row = (py * self.width) as usize;
+            let pyf = py as f32 + 0.5;
+            let dy = pyf - cy;
+            let vt = ((pyf - (cy - r)) / (r * 2.0).max(1.0)).clamp(0.0, 1.0);
+            let top_sheen_a = if vt < 0.34 {
+                let k = 1.0 - vt / 0.34;
+                18.0 * k * k
+            } else {
+                0.0
+            };
+
+            for px in x0..x1 {
+                let pxf = px as f32 + 0.5;
+                let dx = pxf - cx;
+                let dist = (dx * dx + dy * dy).sqrt();
+                let d = dist - r;
+                let idx = row + px as usize;
+
+                if d > -0.5 && sh_base_a > 0.005 {
+                    let out_mask = (d + 0.5).clamp(0.0, 1.0);
+                    let d_tight = ((dx * dx + (dy - 1.8) * (dy - 1.8)).sqrt() - r).max(0.0);
+                    let s1 = (1.0 - (d_tight / 5.5).min(1.0)).powf(2.1) * sh_base_a;
+                    let sa = (s1 * out_mask * 255.0).round().clamp(0.0, 96.0) as u8;
+                    if sa > 0 {
+                        self.pixels[idx] =
+                            blend_pixel(self.pixels[idx], Rgba::new(shadow.r, shadow.g, shadow.b, sa), 1.0);
+                    }
+                }
+
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                if cov <= 0.001 {
+                    continue;
+                }
+
+                let mut dst = blend_pixel(self.pixels[idx], veil_col, cov);
+                let edge = (-d).max(0.0);
+                if edge > 1.1 && edge < 4.5 {
+                    let k = 1.0 - ((edge - 2.6).abs() / 1.8).clamp(0.0, 1.0);
+                    let dip_a = (k * if dark_mode { 14.0 } else { 8.0 }).round() as u8;
+                    if dip_a > 0 {
+                        dst = blend_pixel(dst, Rgba::new(4, 8, 14, dip_a), cov);
+                    }
+                }
+                let sa = top_sheen_a.round() as u8;
+                if sa > 0 {
+                    dst = blend_pixel(dst, Rgba::new(246, 251, 255, sa), cov);
+                }
+
+                if rim_scale > 0.0 && dist > 0.001 {
+                    let rim_cov = 0.5 - ((d + 0.40).abs() - 0.44);
+                    if rim_cov > 0.0 {
+                        let nx = dx / dist;
+                        let ny = dy / dist;
+                        let top_left = ((-nx * 0.52 - ny * 0.85).max(0.0)).powf(1.55);
+                        let bot_right = ((nx * 0.45 + ny * 0.89).max(0.0)).powf(2.1) * 0.36;
+                        let catch = (top_left + bot_right).min(1.0);
+                        let alpha = ((14.0 + 54.0 * catch) * rim_scale)
+                            .round()
+                            .clamp(0.0, 76.0) as u8;
+                        dst = blend_pixel(dst, Rgba::new(246, 251, 255, alpha), rim_cov);
+                    }
+                }
+
+                self.pixels[idx] = dst;
             }
         }
     }
@@ -1808,6 +2155,45 @@ impl Canvas {
     pub fn draw_search_icon_themed(&mut self, cx: f32, cy: f32, col: Rgba) {
         self.stroke_circle(cx - 1.2, cy - 1.2, 4.2, 1.3, col);
         self.draw_line(cx + 1.8, cy + 1.8, cx + 5.4, cy + 5.4, 1.4, col);
+    }
+
+    /// Minimalist SupremacyUI / macOS Power (`⏻`) vector glyph (zero bitmap blur!).
+    pub fn draw_power_icon(&mut self, cx: f32, cy: f32, col: Rgba) {
+        let rad = 5.4f32;
+        let half_t = 0.72f32;
+        let x0 = (cx - rad - 1.5).floor().max(0.0) as i32;
+        let x1 = (cx + rad + 1.5).ceil().min(self.width as f32) as i32;
+        let y0 = (cy - rad - 1.5).floor().max(0.0) as i32;
+        let y1 = (cy + rad + 1.5).ceil().min(self.height as f32) as i32;
+        for py in y0..y1 {
+            let row = (py * self.width) as usize;
+            let dy = py as f32 + 0.5 - (cy + 0.6);
+            for px in x0..x1 {
+                let dx = px as f32 + 0.5 - cx;
+                // Leave clean 64-degree gap at top center for the vertical power stem
+                if !(dy < 0.0 && dx.abs() < (-dy) * 0.64) {
+                    let d = (dx * dx + dy * dy).sqrt() - rad;
+                    let cov = 0.5 - (d.abs() - half_t);
+                    if cov > 0.0 {
+                        let idx = row + px as usize;
+                        self.pixels[idx] = blend_pixel(self.pixels[idx], col, cov);
+                    }
+                }
+            }
+        }
+        self.draw_line(cx, cy - 6.0, cx, cy - 0.6, 1.45, col);
+    }
+
+    /// Compact 2x2 rounded-square System Tray icon for Top Bar (opens Tray Grid Popover).
+    pub fn draw_tray_grid_icon(&mut self, cx: f32, cy: f32, col: Rgba) {
+        let s = 3.6f32;
+        let g = 1.6f32;
+        let x0 = cx - s - g * 0.5;
+        let y0 = cy - s - g * 0.5;
+        self.stroke_rounded_rect(x0, y0, s, s, 1.0, 1.0, col);
+        self.stroke_rounded_rect(x0 + s + g, y0, s, s, 1.0, 1.0, col);
+        self.stroke_rounded_rect(x0, y0 + s + g, s, s, 1.0, 1.0, col);
+        self.stroke_rounded_rect(x0 + s + g, y0 + s + g, s, s, 1.0, 1.0, col);
     }
 
     pub fn draw_control_center_icon_themed(&mut self, x: f32, y: f32, col: Rgba, knob_cut: Rgba) {

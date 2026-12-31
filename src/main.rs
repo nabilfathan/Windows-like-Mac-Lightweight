@@ -7,6 +7,7 @@ mod canvas;
 mod control_center;
 mod dock;
 mod glass_menu;
+mod gpu_glass;
 mod icons;
 mod keyboard;
 mod lan_share;
@@ -27,26 +28,29 @@ use appbar::{
 };
 use backdrop::{BackdropBuffer, RawWallpaper, WallpaperFingerprint};
 use control_center::{
-    brightness_from_x, clamped_popover_pos, hit_test_control_center, launch_calculator,
-    launch_screen_capture, media_next, media_prev, media_toggle, render_control_center_canvas,
-    volume_from_x, CcHit, ControlCenterState, CC_H, CC_W,
+    brightness_from_x, clamped_popover_pos, control_center_glass_cards, hit_test_control_center,
+    launch_calculator, launch_screen_capture, media_next, media_prev, media_toggle,
+    render_control_center_canvas, volume_from_x, CcHit, ControlCenterState, CC_H, CC_W,
 };
 use dock::{
     activate_dock_item, build_dock_items, close_dock_window, dock_pill_height, dock_total_width,
-    effective_icon_size, get_hwnd_exe_full, hit_test_dock, is_inside_dock_pill,
-    launch_new_instance, position_dock_window, refresh_running_windows, render_dock, DockItem,
-    DOCK_APP_CATALOG, DOCK_BOTTOM_MARGIN, DOCK_TOP_PAD, DOCK_WINDOW_GAP,
+    dock_window_pos, effective_icon_size, get_hwnd_exe_full, hit_test_dock, is_inside_dock_pill,
+    launch_new_instance, position_dock_window, refresh_running_windows, render_dock,
+    render_dock_canvas, DockItem, DOCK_APP_CATALOG, DOCK_BOTTOM_MARGIN, DOCK_TOP_PAD,
+    DOCK_WINDOW_GAP,
 };
 use glass_menu::{
     build_app_menu, build_apple_menu, build_dock_menu, build_topbar_menu, build_tray_app_menu,
     GlassOverlayKind, GlassOverlayState, MenuCommand, SettingsTab, SETTINGS_H, SETTINGS_W,
 };
+use gpu_glass::{GlassCardRect, GpuGlassEngine, GpuGlassPreset, GpuGlassWindow};
 use keyboard::{VirtualKeyboardState, KB_H, KB_W};
 use lan_share::LanShareHandle;
 use notch::{
-    copy_text_to_clipboard, dismiss_os_notification, hit_test_notch_window, notch_body_dims,
-    peek_clipboard_text, query_windows_notifications, render_notch_window, NotifFeed, NotchHit,
-    NotchRenderCtx, NotchTab, Spring, NOTCH_COLLAPSED_W, NOTCH_FIXED_WIN_H, NOTCH_FIXED_WIN_W,
+    copy_text_to_clipboard, dismiss_all_os_notifications, dismiss_os_notification,
+    hit_test_notch_window, notch_body_dims, peek_clipboard_text, query_windows_notifications,
+    render_notch_window, NotifFeed, NotchHit, NotchRenderCtx, NotchTab, Spring, NOTCH_COLLAPSED_W,
+    NOTCH_FIXED_WIN_H, NOTCH_FIXED_WIN_W,
 };
 use spotlight::{execute_spot_action, SpotAction, SpotlightState, SPOT_W};
 use state::{
@@ -68,8 +72,9 @@ use topbar::{
     TopBarAction, TopBarLive, TOPBAR_BASE_H,
 };
 use topbar_popovers::{
-    activate_tray_app, quit_tray_app, render_tray_tooltip, PopoverHit, TopPopoverKind,
-    TopPopoverState,
+    activate_tray_app, execute_power_lock, execute_power_restart, execute_power_shutdown,
+    execute_power_sign_out, execute_power_sleep, quit_tray_app, render_tray_tooltip, PopoverHit,
+    TopPopoverKind, TopPopoverState,
 };
 use tray::{
     add_tray_icon, remove_tray_icon, shell_open, show_windows_tray_fallback_menu, ID_TRAY_CONTROL,
@@ -78,6 +83,7 @@ use tray::{
 };
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Console::SetConsoleCtrlHandler;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
@@ -97,7 +103,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WA_CLICKACTIVE, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE,
     WM_DPICHANGED, WM_DROPFILES, WM_ENDSESSION, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 use windows_style::{
     apply_rounded_corners_to_all, friendly_app_name, get_foreground, handle_traffic_click,
@@ -277,6 +284,13 @@ struct AppState {
     wallpaper_fp: WallpaperFingerprint,
     wallpaper_pending: Arc<Mutex<Option<(RawWallpaper, BackdropBuffer)>>>,
     wallpaper_busy: Arc<AtomicBool>,
+    gpu_engine: Option<GpuGlassEngine>,
+    gpu_dock: Option<GpuGlassWindow>,
+    gpu_cc: Option<GpuGlassWindow>,
+    gpu_menu: Option<GpuGlassWindow>,
+    gpu_popover: Option<GpuGlassWindow>,
+    gpu_spot: Option<GpuGlassWindow>,
+    gpu_kb: Option<GpuGlassWindow>,
     cc_backdrop: Option<BackdropBuffer>,
     menu_backdrop: Option<BackdropBuffer>,
     last_menu_cap: Instant,
@@ -540,6 +554,7 @@ impl AppState {
                 input_lang: self.input_lang,
                 search_open: self.spot.visible,
                 keyboard_open: self.kb.visible,
+                notif_count: self.notifs.items.len(),
             }
         } else {
             TopBarLive {
@@ -548,12 +563,48 @@ impl AppState {
                 input_lang: self.input_lang,
                 search_open: self.spot.visible,
                 keyboard_open: self.kb.visible,
+                notif_count: self.notifs.items.len(),
                 ..TopBarLive::default()
             }
         }
     }
 
+    fn sync_gpu_glass_params(&mut self) {
+        if let Some(ref mut eng) = self.gpu_engine {
+            if eng.sync_params(self.cfg.glass_tint, self.cfg.dark_mode) {
+                if let Some(ref mut w) = self.gpu_dock {
+                    w.rebind_brush(eng);
+                }
+                if let Some(ref mut w) = self.gpu_cc {
+                    w.rebind_brush(eng);
+                }
+                if let Some(ref mut w) = self.gpu_menu {
+                    w.rebind_brush(eng);
+                }
+                if let Some(ref mut w) = self.gpu_popover {
+                    w.rebind_brush(eng);
+                }
+                if let Some(ref mut w) = self.gpu_spot {
+                    w.rebind_brush(eng);
+                }
+                if let Some(ref mut w) = self.gpu_kb {
+                    w.rebind_brush(eng);
+                }
+            }
+        }
+    }
+
     fn redraw_spotlight(&mut self) {
+        if let (Some(ref eng), Some(ref mut gwin)) = (&self.gpu_engine, &mut self.gpu_spot) {
+            self.spot.backdrop = None;
+            let (c, wx, wy) = self.spot.render_canvas(&self.cfg);
+            let cards = self.spot.glass_cards();
+            let tc = self.spot_spring.pos.clamp(0.0, 1.0);
+            let slide = -((1.0 - tc) * 14.0);
+            gwin.present_canvas(eng, &c, wx, wy, &cards, tc, slide);
+            self.spot.cached = Some((c, wx, wy));
+            return;
+        }
         let (c, wx, wy) = self.spot.render_canvas(&self.cfg);
         self.spot.cached = Some((c, wx, wy));
         self.spot
@@ -578,18 +629,22 @@ impl AppState {
         self.spot.selected = 0;
         self.spot.hovered = -1;
         self.spot.refresh_results(&self.dock_items);
-        let (x, y, w, h) = self.spot.bounds();
-        unsafe {
-            let _ = ShowWindow(self.spot_hwnd, SW_HIDE);
-            let _ = DwmFlush();
+        if self.gpu_spot.is_some() {
+            self.spot.backdrop = None;
+        } else {
+            let (x, y, w, h) = self.spot.bounds();
+            unsafe {
+                let _ = ShowWindow(self.spot_hwnd, SW_HIDE);
+                let _ = DwmFlush();
+            }
+            self.spot.backdrop = BackdropBuffer::capture_screen_region_tinted(
+                x,
+                y,
+                w,
+                h,
+                self.cfg.glass_tint,
+            );
         }
-        self.spot.backdrop = BackdropBuffer::capture_screen_region_tinted(
-            x,
-            y,
-            w,
-            h,
-            self.cfg.glass_tint,
-        );
         self.spot_spring.pos = 0.08;
         self.spot_spring.vel = 0.0;
         self.spot_spring.target = 1.0;
@@ -625,6 +680,16 @@ impl AppState {
 
     fn redraw_keyboard(&mut self) {
         let lang = std::str::from_utf8(&self.input_lang).unwrap_or("EN");
+        if let (Some(ref eng), Some(ref mut gwin)) = (&self.gpu_engine, &mut self.gpu_kb) {
+            self.kb.backdrop = None;
+            let (c, wx, wy) = self.kb.render_canvas(&self.cfg, lang);
+            let cards = self.kb.glass_cards();
+            let tc = self.kb_spring.pos.clamp(0.0, 1.0);
+            let slide = (1.0 - tc) * 18.0;
+            gwin.present_canvas(eng, &c, wx, wy, &cards, tc, slide);
+            self.kb.cached = Some((c, wx, wy));
+            return;
+        }
         let (c, wx, wy) = self.kb.render_canvas(&self.cfg, lang);
         self.kb.cached = Some((c, wx, wy));
         self.kb
@@ -643,18 +708,22 @@ impl AppState {
         self.kb.visible = true;
         self.kb.hovered = -1;
         self.kb.pressed = -1;
-        let (x, y, w, h) = self.kb.bounds();
-        unsafe {
-            let _ = ShowWindow(self.kb_hwnd, SW_HIDE);
-            let _ = DwmFlush();
+        if self.gpu_kb.is_some() {
+            self.kb.backdrop = None;
+        } else {
+            let (x, y, w, h) = self.kb.bounds();
+            unsafe {
+                let _ = ShowWindow(self.kb_hwnd, SW_HIDE);
+                let _ = DwmFlush();
+            }
+            self.kb.backdrop = BackdropBuffer::capture_screen_region_tinted(
+                x,
+                y,
+                w,
+                h,
+                self.cfg.glass_tint,
+            );
         }
-        self.kb.backdrop = BackdropBuffer::capture_screen_region_tinted(
-            x,
-            y,
-            w,
-            h,
-            self.cfg.glass_tint,
-        );
         self.kb_spring.pos = 0.08;
         self.kb_spring.vel = 0.0;
         self.kb_spring.target = 1.0;
@@ -712,17 +781,26 @@ impl AppState {
     fn redraw_popover(&mut self) {
         if self.popover.is_open() {
             self.popover_dirty = true;
+            let use_gpu = self.gpu_engine.is_some() && self.gpu_popover.is_some();
+            let bg_arg = if use_gpu { None } else { self.popover_backdrop.as_ref() };
+            let wp_arg = if use_gpu { None } else { self.wallpaper_backdrop.as_ref() };
             if let Some((c, wx, wy)) = self.popover.render_canvas(
                 self.top_bar_h(),
                 &self.cfg,
                 &self.cc,
-                self.popover_backdrop.as_ref(),
-                self.wallpaper_backdrop.as_ref(),
+                bg_arg,
+                wp_arg,
             ) {
                 let t = self.popover_spring.pos.clamp(0.0, 1.0);
-                let alpha = (t * 255.0).round() as u8;
-                let slide = ((1.0 - t) * 10.0).round() as i32;
-                c.present_alpha(self.popover_hwnd, wx, wy - slide, alpha);
+                let slide_f = -((1.0 - t) * 10.0);
+                if let (Some(ref eng), Some(ref mut gwin)) = (&self.gpu_engine, &mut self.gpu_popover) {
+                    let cards = [GlassCardRect::new(0.0, 0.0, c.width as f32, c.height as f32, 18.0)];
+                    gwin.present_canvas(eng, &c, wx, wy, &cards, t, slide_f);
+                } else {
+                    let alpha = (t * 255.0).round() as u8;
+                    let slide = ((1.0 - t) * 10.0).round() as i32;
+                    c.present_alpha(self.popover_hwnd, wx, wy - slide, alpha);
+                }
                 self.popover_cached = Some((c, wx, wy));
                 self.popover_dirty = false;
             }
@@ -747,7 +825,9 @@ impl AppState {
         }
         self.popover.open(kind, &self.cc);
         let bh = self.top_bar_h();
-        if let Some((x, y, w, h)) = self.popover.bounds(bh) {
+        if self.gpu_popover.is_some() {
+            self.popover_backdrop = None;
+        } else if let Some((x, y, w, h)) = self.popover.bounds(bh) {
             unsafe {
                 let _ = ShowWindow(self.popover_hwnd, SW_HIDE);
                 let _ = DwmFlush();
@@ -837,8 +917,24 @@ impl AppState {
     fn redraw_glass(&mut self) {
         if self.glass.is_visible() {
             let t = self.glass_spring.pos.clamp(0.05, 1.0);
+            let is_popup = matches!(self.glass.kind, GlassOverlayKind::PopupMenu { .. });
+            if let (Some(ref eng), Some(ref mut gwin)) = (&self.gpu_engine, &mut self.gpu_menu) {
+                if let Some((c, x, y)) = self.glass.render_overlay_canvas(
+                    &self.cfg,
+                    None,
+                    None,
+                    &self.dock_items,
+                ) {
+                    let cards = self.glass.glass_cards();
+                    let slide = if is_popup { -((1.0 - t) * 9.0) } else { 0.0 };
+                    gwin.present_canvas(eng, &c, x, y, &cards, t, slide);
+                    self.menu_cached = Some((c, x, y));
+                    self.menu_dirty = false;
+                }
+                return;
+            }
             let alpha = (t * 255.0).round() as u8;
-            if matches!(self.glass.kind, GlassOverlayKind::PopupMenu { .. }) {
+            if is_popup {
                 if let Some((c, x, y)) = self.glass.render_to_canvas(&self.cfg, self.menu_backdrop.as_ref()) {
                     let slide = ((1.0 - t) * 9.0).round() as i32;
                     c.present_alpha(self.menu_hwnd, x, y - slide, alpha);
@@ -930,9 +1026,12 @@ impl AppState {
         render_notch_window(self.notch_hwnd, screen_width(), &rctx, &mut self.notch_canvas);
     }
 
-    /// Instant (~2ms) re-blur from RAM-cached `RawWallpaper` for Liquid Glass slider drags,
-    /// falling back to a non-blocking background decode if the wallpaper isn't cached yet.
+    /// Instant (<0.3ms) live GPU blur & vibrancy update for Liquid Glass slider drags.
     fn refresh_wallpaper_tint_fast(&mut self) {
+        if self.gpu_engine.is_some() {
+            self.sync_gpu_glass_params();
+            return;
+        }
         if let Some(ref raw) = self.wallpaper_raw {
             self.wallpaper_backdrop = Some(BackdropBuffer::from_raw_tinted(raw, self.cfg.glass_tint));
             self.wallpaper_dock_backdrop = Some(BackdropBuffer::from_raw_dock_crystal(raw, self.cfg.glass_tint));
@@ -941,9 +1040,11 @@ impl AppState {
         }
     }
 
-    /// Off-thread wallpaper read + WIC decode + 3-pass blur so changing wallpaper NEVER stalls
-    /// the Dock or Win32 message thread. Coalesces rapid changes and retries once mid-write.
+    /// Off-thread wallpaper read + WIC decode + 3-pass blur (CPU fallback only; skipped when GPU HostBackdrop is active).
     fn spawn_wallpaper_refresh(&self) {
+        if self.gpu_engine.is_some() {
+            return;
+        }
         if self
             .wallpaper_busy
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -981,28 +1082,48 @@ impl AppState {
         });
     }
 
-    fn redraw_dock_now(&self) {
+    fn redraw_dock_now(&mut self) {
         if self.cfg.dock_enabled && !self.fullscreen_hidden {
             let max_hide = self.dock_max_hide();
+            let hide_y = (self.dock_hide_spring.pos * max_hide).round() as i32;
             let scales = self.dock_scales_vec();
-            render_dock(
-                self.dock_hwnd,
-                screen_width(),
-                screen_height(),
-                &self.dock_items,
-                self.dock_hover,
-                &scales,
-                &self.cfg,
-                (self.dock_hide_spring.pos * max_hide).round() as i32,
-                self.wallpaper_dock_backdrop.as_ref(),
-            );
+            let sw = screen_width();
+            let sh = screen_height();
+            if let (Some(ref eng), Some(ref mut gwin)) = (&self.gpu_engine, &mut self.gpu_dock) {
+                let (c, wx, wy, cards) = render_dock_canvas(
+                    sw,
+                    sh,
+                    &self.dock_items,
+                    self.dock_hover,
+                    &scales,
+                    &self.cfg,
+                    hide_y,
+                    None,
+                );
+                gwin.present_canvas(eng, &c, wx, wy, &cards, 1.0, 0.0);
+            } else {
+                render_dock(
+                    self.dock_hwnd,
+                    sw,
+                    sh,
+                    &self.dock_items,
+                    self.dock_hover,
+                    &scales,
+                    &self.cfg,
+                    hide_y,
+                    self.wallpaper_dock_backdrop.as_ref(),
+                );
+            }
         }
     }
 
     fn show_glass_overlay(&mut self) {
         if self.glass.is_visible() {
             let is_settings = matches!(self.glass.kind, GlassOverlayKind::SettingsPanel { .. });
-            if let Some((x, y, w, h)) = self.glass.bounds() {
+            if self.gpu_menu.is_some() {
+                self.menu_backdrop = None;
+                self.glass.invalidate_cache();
+            } else if let Some((x, y, w, h)) = self.glass.bounds() {
                 unsafe {
                     let _ = ShowWindow(self.menu_hwnd, SW_HIDE);
                     let _ = DwmFlush();
@@ -1073,6 +1194,9 @@ impl AppState {
     }
 
     fn refresh_settings_backdrop_now(&mut self) {
+        if self.gpu_menu.is_some() {
+            return; // Real-time GPU HostBackdrop tracks background windows automatically!
+        }
         if !matches!(self.glass.kind, GlassOverlayKind::SettingsPanel { .. }) {
             return;
         }
@@ -1129,17 +1253,21 @@ impl AppState {
         {
             let bar_h = self.top_bar_h();
             let (cc_x, cc_y) = clamped_popover_pos(self.top_hwnd, bar_h, 1.0);
-            unsafe {
-                let _ = ShowWindow(self.ctrl_hwnd, SW_HIDE);
-                let _ = DwmFlush();
+            if self.gpu_cc.is_some() {
+                self.cc_backdrop = None;
+            } else {
+                unsafe {
+                    let _ = ShowWindow(self.ctrl_hwnd, SW_HIDE);
+                    let _ = DwmFlush();
+                }
+                self.cc_backdrop = BackdropBuffer::capture_screen_region_tinted(
+                    cc_x,
+                    cc_y,
+                    CC_W,
+                    CC_H,
+                    self.cfg.glass_tint,
+                );
             }
-            self.cc_backdrop = BackdropBuffer::capture_screen_region_tinted(
-                cc_x,
-                cc_y,
-                CC_W,
-                CC_H,
-                self.cfg.glass_tint,
-            );
             self.cc.refresh_volume_sync();
             self.cc.refresh_async();
             self.cc_dirty = true;
@@ -1243,7 +1371,7 @@ impl AppState {
             any_moving = true;
         }
 
-        // 3. Custom Toggle Switches + Silky cached slide+fade for Glass Menus & Status Popovers
+        // 3. Custom Toggle Switches + Silky GPU transform slide+fade for Glass Menus & Status Popovers
         let glass_fade = self.glass_spring.step(dt);
         let glass_tog = self.glass.is_visible() && self.glass.step_toggles(&self.cfg, dt);
         if glass_fade || glass_tog {
@@ -1253,17 +1381,27 @@ impl AppState {
                     self.redraw_glass();
                 } else if let Some((ref cached, x, y)) = self.menu_cached {
                     let t = self.glass_spring.pos.clamp(0.0, 1.0);
-                    let alpha = (t * 255.0).round() as u8;
-                    let slide = ((1.0 - t) * 9.0).round() as i32;
-                    cached.present_alpha(self.menu_hwnd, x, y - slide, alpha);
+                    let slide_f = -((1.0 - t) * 9.0);
+                    if let Some(ref mut gwin) = self.gpu_menu {
+                        gwin.present_transform_only(x, y, t, slide_f);
+                    } else {
+                        let alpha = (t * 255.0).round() as u8;
+                        let slide = ((1.0 - t) * 9.0).round() as i32;
+                        cached.present_alpha(self.menu_hwnd, x, y - slide, alpha);
+                    }
                 }
             } else if self.menu_win_visible {
                 if self.glass_spring.pos > 0.02 {
                     if let Some((ref cached, x, y)) = self.menu_cached {
                         let t = self.glass_spring.pos.clamp(0.0, 1.0);
-                        let alpha = (t * 255.0).round() as u8;
-                        let slide = ((1.0 - t) * 9.0).round() as i32;
-                        cached.present_alpha(self.menu_hwnd, x, y - slide, alpha);
+                        let slide_f = -((1.0 - t) * 9.0);
+                        if let Some(ref mut gwin) = self.gpu_menu {
+                            gwin.present_transform_only(x, y, t, slide_f);
+                        } else {
+                            let alpha = (t * 255.0).round() as u8;
+                            let slide = ((1.0 - t) * 9.0).round() as i32;
+                            cached.present_alpha(self.menu_hwnd, x, y - slide, alpha);
+                        }
                     }
                 } else {
                     self.menu_win_visible = false;
@@ -1291,17 +1429,27 @@ impl AppState {
                     self.redraw_popover();
                 } else if let Some((ref cached, wx, wy)) = self.popover_cached {
                     let t = self.popover_spring.pos.clamp(0.0, 1.0);
-                    let alpha = (t * 255.0).round() as u8;
-                    let slide = ((1.0 - t) * 10.0).round() as i32;
-                    cached.present_alpha(self.popover_hwnd, wx, wy - slide, alpha);
+                    let slide_f = -((1.0 - t) * 10.0);
+                    if let Some(ref mut gwin) = self.gpu_popover {
+                        gwin.present_transform_only(wx, wy, t, slide_f);
+                    } else {
+                        let alpha = (t * 255.0).round() as u8;
+                        let slide = ((1.0 - t) * 10.0).round() as i32;
+                        cached.present_alpha(self.popover_hwnd, wx, wy - slide, alpha);
+                    }
                 }
             } else if self.popover_win_visible {
                 if self.popover_spring.pos > 0.02 {
                     if let Some((ref cached, wx, wy)) = self.popover_cached {
                         let t = self.popover_spring.pos.clamp(0.0, 1.0);
-                        let alpha = (t * 255.0).round() as u8;
-                        let slide = ((1.0 - t) * 10.0).round() as i32;
-                        cached.present_alpha(self.popover_hwnd, wx, wy - slide, alpha);
+                        let slide_f = -((1.0 - t) * 10.0);
+                        if let Some(ref mut gwin) = self.gpu_popover {
+                            gwin.present_transform_only(wx, wy, t, slide_f);
+                        } else {
+                            let alpha = (t * 255.0).round() as u8;
+                            let slide = ((1.0 - t) * 10.0).round() as i32;
+                            cached.present_alpha(self.popover_hwnd, wx, wy - slide, alpha);
+                        }
                     }
                 } else {
                     self.popover_win_visible = false;
@@ -1313,7 +1461,7 @@ impl AppState {
             }
         }
 
-        // 3b. Spotlight & Virtual Keyboard smooth cached springs
+        // 3b. Spotlight & Virtual Keyboard smooth cached GPU springs
         self.spot_spring.target = if self.spot.visible { 1.0 } else { 0.0 };
         if self.spot_spring.step(dt) {
             any_moving = true;
@@ -1324,8 +1472,17 @@ impl AppState {
                         let _ = ShowWindow(self.spot_hwnd, SW_SHOW);
                     }
                 }
-                self.spot
-                    .present_frame(self.spot_hwnd, &self.cfg, self.spot_spring.pos);
+                let tc = self.spot_spring.pos.clamp(0.0, 1.0);
+                if let Some(ref mut gwin) = self.gpu_spot {
+                    if let Some((_, wx, wy)) = self.spot.cached {
+                        gwin.present_transform_only(wx, wy, tc, -((1.0 - tc) * 14.0));
+                    } else {
+                        self.redraw_spotlight();
+                    }
+                } else {
+                    self.spot
+                        .present_frame(self.spot_hwnd, &self.cfg, self.spot_spring.pos);
+                }
             } else if self.spot_win_visible {
                 self.spot_win_visible = false;
                 self.spot.cached = None;
@@ -1346,8 +1503,17 @@ impl AppState {
                         let _ = ShowWindow(self.kb_hwnd, SW_SHOW);
                     }
                 }
-                self.kb
-                    .present_frame(self.kb_hwnd, &self.cfg, lang, self.kb_spring.pos);
+                let tc = self.kb_spring.pos.clamp(0.0, 1.0);
+                if let Some(ref mut gwin) = self.gpu_kb {
+                    if let Some((_, wx, wy)) = self.kb.cached {
+                        gwin.present_transform_only(wx, wy, tc, (1.0 - tc) * 18.0);
+                    } else {
+                        self.redraw_keyboard();
+                    }
+                } else {
+                    self.kb
+                        .present_frame(self.kb_hwnd, &self.cfg, lang, self.kb_spring.pos);
+                }
             } else if self.kb_win_visible {
                 self.kb_win_visible = false;
                 self.kb.cached = None;
@@ -1397,27 +1563,41 @@ impl AppState {
 
         if cc_moving || self.cc_dirty {
             if self.cc.open_t > 0.015 {
-                if self.cc_dirty || self.cc_cached.is_none() {
+                let need_upload = self.cc_dirty || self.cc_cached.is_none();
+                let use_gpu = self.gpu_engine.is_some() && self.gpu_cc.is_some();
+                if need_upload {
+                    let bg_arg = if use_gpu { None } else { self.cc_backdrop.as_ref() };
                     let c = render_control_center_canvas(
                         self.top_hwnd,
                         bar_h,
                         &self.cfg,
                         &mut self.cc,
-                        self.cc_backdrop.as_ref(),
+                        bg_arg,
                     );
                     self.cc_cached = Some(c);
                     self.cc_dirty = false;
                 }
-                if let Some(ref cached) = self.cc_cached {
-                    if !self.cc_win_visible {
-                        self.cc_win_visible = true;
-                        unsafe {
-                            let _ = ShowWindow(self.ctrl_hwnd, SW_SHOW);
-                        }
+                if !self.cc_win_visible {
+                    self.cc_win_visible = true;
+                    unsafe {
+                        let _ = ShowWindow(self.ctrl_hwnd, SW_SHOW);
                     }
-                    // Smooth symmetric ease-out slide + alpha on cached bitmap (<0.2ms/frame = 120 FPS!)
-                    let (wx, wy) = clamped_popover_pos(self.top_hwnd, bar_h, self.cc.open_t);
-                    let alpha = (self.cc.open_t * 255.0).round().clamp(0.0, 255.0) as u8;
+                }
+                let t = self.cc.open_t.clamp(0.0, 1.0);
+                if let (Some(ref eng), Some(ref mut gwin)) = (&self.gpu_engine, &mut self.gpu_cc) {
+                    let (wx, wy) = clamped_popover_pos(self.top_hwnd, bar_h, 1.0);
+                    let slide_f = -((1.0 - t) * 10.0);
+                    if need_upload {
+                        if let Some(ref cached) = self.cc_cached {
+                            let cards = control_center_glass_cards();
+                            gwin.present_canvas(eng, cached, wx, wy, &cards, t, slide_f);
+                        }
+                    } else {
+                        gwin.present_transform_only(wx, wy, t, slide_f);
+                    }
+                } else if let Some(ref cached) = self.cc_cached {
+                    let (wx, wy) = clamped_popover_pos(self.top_hwnd, bar_h, t);
+                    let alpha = (t * 255.0).round().clamp(0.0, 255.0) as u8;
                     cached.present_alpha(self.ctrl_hwnd, wx, wy, alpha);
                 }
             } else if self.cc_win_visible {
@@ -1438,21 +1618,15 @@ impl AppState {
             let max_hide = self.dock_max_hide();
             let hide_y = (self.dock_hide_spring.pos * max_hide).round() as i32;
             if dock_dirty {
-                let scales = self.dock_scales_vec();
-                render_dock(
-                    self.dock_hwnd,
-                    sw,
-                    sh,
-                    &self.dock_items,
-                    self.dock_hover,
-                    &scales,
-                    &self.cfg,
-                    hide_y,
-                    self.wallpaper_dock_backdrop.as_ref(),
-                );
+                self.redraw_dock_now();
             } else if dock_hide_moved {
-                // Fast ~0.01ms GPU window slide — zero optical glass recompute!
-                position_dock_window(self.dock_hwnd, sw, sh, &self.dock_items, &self.cfg, hide_y);
+                // Fast ~0.01ms GPU window slide — zero texture upload, live real-time GPU blur!
+                if let Some(ref mut gwin) = self.gpu_dock {
+                    let (wx, wy) = dock_window_pos(sw, sh, &self.dock_items, &self.cfg, hide_y);
+                    gwin.move_window_only(wx, wy);
+                } else {
+                    position_dock_window(self.dock_hwnd, sw, sh, &self.dock_items, &self.cfg, hide_y);
+                }
             }
         }
 
@@ -1463,16 +1637,26 @@ impl AppState {
         if self.cc.open_t > 0.015 {
             self.cc_dirty = true;
             let bar_h = self.top_bar_h();
+            let use_gpu = self.gpu_engine.is_some() && self.gpu_cc.is_some();
+            let bg_arg = if use_gpu { None } else { self.cc_backdrop.as_ref() };
             let c = render_control_center_canvas(
                 self.top_hwnd,
                 bar_h,
                 &self.cfg,
                 &mut self.cc,
-                self.cc_backdrop.as_ref(),
+                bg_arg,
             );
-            let (wx, wy) = clamped_popover_pos(self.top_hwnd, bar_h, self.cc.open_t);
-            let alpha = (self.cc.open_t * 255.0).round().clamp(0.0, 255.0) as u8;
-            c.present_alpha(self.ctrl_hwnd, wx, wy, alpha);
+            let t = self.cc.open_t.clamp(0.0, 1.0);
+            if let (Some(ref eng), Some(ref mut gwin)) = (&self.gpu_engine, &mut self.gpu_cc) {
+                let (wx, wy) = clamped_popover_pos(self.top_hwnd, bar_h, 1.0);
+                let slide_f = -((1.0 - t) * 10.0);
+                let cards = control_center_glass_cards();
+                gwin.present_canvas(eng, &c, wx, wy, &cards, t, slide_f);
+            } else {
+                let (wx, wy) = clamped_popover_pos(self.top_hwnd, bar_h, t);
+                let alpha = (t * 255.0).round().clamp(0.0, 255.0) as u8;
+                c.present_alpha(self.ctrl_hwnd, wx, wy, alpha);
+            }
             self.cc_cached = Some(c);
             self.cc_dirty = false;
         }
@@ -1560,21 +1744,7 @@ impl AppState {
                     let own = self.own_hwnds();
                     self.dock_items = build_dock_items(&self.cfg, &own);
                     self.dock_springs = vec![Spring::new(0.0, 28.0, 0.82); self.dock_items.len()];
-                    if self.cfg.dock_enabled {
-                        let max_hide = self.dock_max_hide();
-                        let scales = self.dock_scales_vec();
-                        render_dock(
-                            self.dock_hwnd,
-                            screen_width(),
-                            screen_height(),
-                            &self.dock_items,
-                            self.dock_hover,
-                            &scales,
-                            &self.cfg,
-                            (self.dock_hide_spring.pos * max_hide).round() as i32,
-                            self.wallpaper_dock_backdrop.as_ref(),
-                        );
-                    }
+                    self.redraw_dock_now();
                     unsafe {
                         let _ = SetTimer(self.top_hwnd, TIMER_REREG, 250, None);
                     }
@@ -1588,40 +1758,14 @@ impl AppState {
                 let own = self.own_hwnds();
                 self.dock_items = build_dock_items(&self.cfg, &own);
                 self.dock_springs = vec![Spring::new(0.0, 28.0, 0.82); self.dock_items.len()];
-                if self.cfg.dock_enabled {
-                    let max_hide = self.dock_max_hide();
-                    let scales = self.dock_scales_vec();
-                    render_dock(
-                        self.dock_hwnd,
-                        screen_width(),
-                        screen_height(),
-                        &self.dock_items,
-                        self.dock_hover,
-                        &scales,
-                        &self.cfg,
-                        (self.dock_hide_spring.pos * max_hide).round() as i32,
-                        self.wallpaper_dock_backdrop.as_ref(),
-                    );
-                }
+                self.redraw_dock_now();
                 self.redraw_glass();
                 return;
             }
             MenuCommand::SetDockIconSize(sz) => {
                 self.cfg.dock_icon_size = sz.clamp(38, 54);
                 save_config(&self.cfg);
-                let max_hide = self.dock_max_hide();
-                let scales = self.dock_scales_vec();
-                render_dock(
-                    self.dock_hwnd,
-                    screen_width(),
-                    screen_height(),
-                    &self.dock_items,
-                    self.dock_hover,
-                    &scales,
-                    &self.cfg,
-                    (self.dock_hide_spring.pos * max_hide).round() as i32,
-                    self.wallpaper_dock_backdrop.as_ref(),
-                );
+                self.redraw_dock_now();
                 let bh = self.dock_appbar_h();
                 if let Some(bar) = &mut self.bottom_bar {
                     bar.set_height_and_register(bh);
@@ -1848,8 +1992,6 @@ impl AppState {
             return;
         }
         self.dpi = dpi_scale(self.top_hwnd);
-        let sw = screen_width();
-        let sh = screen_height();
         let bar_h = self.top_bar_h();
 
         set_taskbar_visible(!self.cfg.hide_taskbar);
@@ -1883,6 +2025,7 @@ impl AppState {
 
         self.redraw_notch();
 
+        self.sync_gpu_glass_params();
         if self.cfg.dock_enabled {
             let bh = self.dock_appbar_h();
             if let Some(bar) = &mut self.bottom_bar {
@@ -1891,19 +2034,7 @@ impl AppState {
             unsafe {
                 let _ = ShowWindow(self.dock_hwnd, SW_SHOW);
             }
-            let max_hide = self.dock_max_hide();
-            let scales = self.dock_scales_vec();
-            render_dock(
-                self.dock_hwnd,
-                sw,
-                sh,
-                &self.dock_items,
-                self.dock_hover,
-                &scales,
-                &self.cfg,
-                (self.dock_hide_spring.pos * max_hide).round() as i32,
-                self.wallpaper_dock_backdrop.as_ref(),
-            );
+            self.redraw_dock_now();
         } else {
             if let Some(bar) = &mut self.bottom_bar {
                 bar.unregister();
@@ -2318,6 +2449,17 @@ unsafe extern "system" fn wnd_proc(
                             st.notifs = query_windows_notifications(&st.local_events);
                             st.popover.set_notifs(&st.notifs);
                             st.redraw_popover();
+                            st.redraw_topbar();
+                            st.redraw_notch();
+                        }
+                        PopoverHit::NotifClearAll => {
+                            dismiss_all_os_notifications();
+                            st.local_events.clear();
+                            st.notifs = query_windows_notifications(&st.local_events);
+                            st.popover.set_notifs(&st.notifs);
+                            st.redraw_popover();
+                            st.redraw_topbar();
+                            st.redraw_notch();
                         }
                         PopoverHit::NotifCalendar => {
                             st.close_popover();
@@ -2330,6 +2472,57 @@ unsafe extern "system" fn wnd_proc(
                         PopoverHit::NotifPrivacy => {
                             st.close_popover();
                             shell_open("ms-settings:privacy-notifications", None);
+                        }
+                        PopoverHit::TrayItem(idx) => {
+                            let apps = st.popover.tray_apps_snapshot();
+                            if let Some(app) = apps.get(idx) {
+                                st.close_popover();
+                                activate_tray_app(app);
+                            }
+                        }
+                        PopoverHit::TrayOpenWin => {
+                            st.close_popover();
+                            set_taskbar_visible(true);
+                            send_win_chord(0x42);
+                        }
+                        PopoverHit::PowerLock => {
+                            st.close_popover();
+                            execute_power_lock();
+                        }
+                        PopoverHit::PowerSleep => {
+                            st.close_popover();
+                            execute_power_sleep();
+                        }
+                        PopoverHit::PowerRestart => {
+                            if st.popover.power_confirm == Some(PopoverHit::PowerRestart) {
+                                st.close_popover();
+                                execute_power_restart();
+                            } else {
+                                st.popover.power_confirm = Some(PopoverHit::PowerRestart);
+                                st.redraw_popover();
+                            }
+                        }
+                        PopoverHit::PowerShutdown => {
+                            if st.popover.power_confirm == Some(PopoverHit::PowerShutdown) {
+                                st.close_popover();
+                                execute_power_shutdown();
+                            } else {
+                                st.popover.power_confirm = Some(PopoverHit::PowerShutdown);
+                                st.redraw_popover();
+                            }
+                        }
+                        PopoverHit::PowerSignOut => {
+                            if st.popover.power_confirm == Some(PopoverHit::PowerSignOut) {
+                                st.close_popover();
+                                execute_power_sign_out();
+                            } else {
+                                st.popover.power_confirm = Some(PopoverHit::PowerSignOut);
+                                st.redraw_popover();
+                            }
+                        }
+                        PopoverHit::PowerRestoreWin => {
+                            st.close_popover();
+                            st.restore_all_default();
                         }
                         PopoverHit::None => {}
                     }
@@ -2414,6 +2607,9 @@ unsafe extern "system" fn wnd_proc(
                             let entries = build_topbar_menu(5, &st.active_app, &st.active_exe, &st.cfg);
                             st.open_or_toggle_topbar_menu(act, x, bh + 4, entries);
                         }
+                        TopBarAction::OpenTrayGrid(cx) => {
+                            st.open_or_toggle_popover(TopPopoverKind::TrayGrid { anchor_x: cx });
+                        }
                         TopBarAction::ToggleTrayExpand => {
                             st.tray_expanded = !st.tray_expanded;
                             if st.tray_expanded {
@@ -2449,6 +2645,9 @@ unsafe extern "system" fn wnd_proc(
                         }
                         TopBarAction::OpenControls => {
                             st.toggle_control_center();
+                        }
+                        TopBarAction::OpenPowerMenu(cx) => {
+                            st.open_or_toggle_popover(TopPopoverKind::PowerMenu { anchor_x: cx });
                         }
                         TopBarAction::OpenClock => {
                             st.notifs = query_windows_notifications(&st.local_events);
@@ -2510,20 +2709,36 @@ unsafe extern "system" fn wnd_proc(
                         NotchHit::NotifPrivacySettings => {
                             shell_open("ms-settings:privacy-notifications", None)
                         }
+                        NotchHit::NotifClearAll => {
+                            if st.notifs.items.is_empty() && st.notifs.access_note.is_some() {
+                                shell_open("ms-settings:privacy-notifications", None);
+                            } else {
+                                dismiss_all_os_notifications();
+                                st.local_events.clear();
+                                st.notifs = query_windows_notifications(&st.local_events);
+                                st.popover.set_notifs(&st.notifs);
+                                st.redraw_notch();
+                                st.redraw_topbar();
+                            }
+                        }
                         NotchHit::NotifOpenCenter => send_win_chord(0x4E),
                         NotchHit::NotifDismiss0 => {
                             if let Some(it) = st.notifs.items.first() {
                                 dismiss_os_notification(it.id);
                             }
                             st.notifs = query_windows_notifications(&st.local_events);
+                            st.popover.set_notifs(&st.notifs);
                             st.redraw_notch();
+                            st.redraw_topbar();
                         }
                         NotchHit::NotifDismiss1 => {
                             if let Some(it) = st.notifs.items.get(1) {
                                 dismiss_os_notification(it.id);
                             }
                             st.notifs = query_windows_notifications(&st.local_events);
+                            st.popover.set_notifs(&st.notifs);
                             st.redraw_notch();
+                            st.redraw_topbar();
                         }
                         NotchHit::DropCopyUrl => {
                             if let Ok(lan) = st.lan.state.lock() {
@@ -2560,6 +2775,10 @@ unsafe extern "system" fn wnd_proc(
                         NotchHit::UtilClipboardHistory => send_win_chord(0x56),
                         NotchHit::CollapsedBody => {
                             if st.notch_spring.pos < 0.5 {
+                                if st.notif_alert.is_some() {
+                                    st.notch_tab = NotchTab::Notifs;
+                                    st.notifs = query_windows_notifications(&st.local_events);
+                                }
                                 st.notch_hovered = true;
                                 st.notch_pinned = true;
                                 st.cc.refresh_media_async();
@@ -2587,6 +2806,27 @@ unsafe extern "system" fn wnd_proc(
                 } else if hwnd.0 == st.traffic_hwnd.0 {
                     let dot = hit_test_traffic_dot(lx, ly);
                     handle_traffic_click(st.last_fg, dot);
+                } else if hwnd.0 == st.popover_hwnd.0
+                    && matches!(st.popover.kind, TopPopoverKind::TrayGrid { .. })
+                {
+                    if let PopoverHit::TrayItem(idx) =
+                        st.popover.hit_test(lx, ly, st.top_bar_h())
+                    {
+                        let apps = st.popover.tray_apps_snapshot();
+                        if let Some(app) = apps.get(idx) {
+                            st.tray_context_idx = idx as i32;
+                            let mut pt = POINT::default();
+                            let _ = GetCursorPos(&mut pt);
+                            st.close_popover();
+                            st.glass.open_popup(
+                                pt.x - 90,
+                                pt.y + 4,
+                                build_tray_app_menu(&app.label),
+                                false,
+                            );
+                            st.show_glass_overlay();
+                        }
+                    }
                 } else if hwnd.0 == st.ctrl_hwnd.0 {
                     match hit_test_control_center(lx, ly) {
                         CcHit::Wifi => {
@@ -2785,6 +3025,27 @@ unsafe extern "system" fn wnd_proc(
                     st.glass
                         .open_popup(pt.x - 80, bh + 4, build_apple_menu(&st.cfg), false);
                     st.show_glass_overlay();
+                } else if hwnd.0 == st.popover_hwnd.0
+                    && matches!(st.popover.kind, TopPopoverKind::TrayGrid { .. })
+                {
+                    if let PopoverHit::TrayItem(idx) =
+                        st.popover.hit_test(lx, ly, st.top_bar_h())
+                    {
+                        let apps = st.popover.tray_apps_snapshot();
+                        if let Some(app) = apps.get(idx) {
+                            st.tray_context_idx = idx as i32;
+                            let mut pt = POINT::default();
+                            let _ = GetCursorPos(&mut pt);
+                            st.close_popover();
+                            st.glass.open_popup(
+                                pt.x - 90,
+                                pt.y + 4,
+                                build_tray_app_menu(&app.label),
+                                false,
+                            );
+                            st.show_glass_overlay();
+                        }
+                    }
                 } else if hwnd.0 == st.ctrl_hwnd.0 {
                     match hit_test_control_center(lx, ly) {
                         CcHit::Wifi => shell_open("ms-settings:network-wifi", None),
@@ -2933,7 +3194,7 @@ unsafe extern "system" fn wnd_proc(
                     }
                     // Lightweight stat()-only wallpaper check (0.02ms) catches Slideshow/Spotlight/Photos
                     // in-place overwrites without any UI thread decode stall.
-                    if st.slow_tick_count % 2 == 0 {
+                    if st.gpu_engine.is_none() && st.slow_tick_count % 2 == 0 {
                         let cur_fp = backdrop::wallpaper_fingerprint();
                         if !cur_fp.path.is_empty() && cur_fp != st.wallpaper_fp {
                             st.wallpaper_fp = cur_fp;
@@ -3125,19 +3386,7 @@ unsafe extern "system" fn wnd_proc(
                     if count_changed && st.cfg.dock_enabled {
                         st.dock_springs
                             .resize(st.dock_items.len(), Spring::new(0.0, 28.0, 0.82));
-                        let max_hide = st.dock_max_hide();
-                        let scales = st.dock_scales_vec();
-                        render_dock(
-                            st.dock_hwnd,
-                            screen_width(),
-                            screen_height(),
-                            &st.dock_items,
-                            st.dock_hover,
-                            &scales,
-                            &st.cfg,
-                            (st.dock_hide_spring.pos * max_hide).round() as i32,
-                            st.wallpaper_dock_backdrop.as_ref(),
-                        );
+                        st.redraw_dock_now();
                     }
                     st.update_traffic_overlay();
 
@@ -3329,6 +3578,38 @@ fn create_overlay_window(
     }
 }
 
+fn create_gpu_overlay_window(
+    hinst: windows::Win32::Foundation::HINSTANCE,
+    class_name: PCWSTR,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    no_activate: bool,
+) -> HWND {
+    let mut ex = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+    if no_activate {
+        ex |= WS_EX_NOACTIVATE;
+    }
+    unsafe {
+        CreateWindowExW(
+            ex,
+            class_name,
+            w!("MacyShell"),
+            WS_POPUP,
+            x,
+            y,
+            w,
+            h,
+            None,
+            None,
+            hinst,
+            None,
+        )
+        .unwrap_or_default()
+    }
+}
+
 fn main() {
     std::panic::set_hook(Box::new(|_| {
         let mut snap = load_snapshot();
@@ -3337,6 +3618,7 @@ fn main() {
     }));
 
     unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), true);
 
         let _mutex = CreateMutexW(None, false, w!("Local\\MacyShell_SingleInstance_Mutex"));
@@ -3392,36 +3674,37 @@ fn main() {
         // Enable drag-and-drop file sharing directly onto the Aya Notch!
         DragAcceptFiles(notch_hwnd, true);
 
+        let gpu_engine = GpuGlassEngine::new(cfg.glass_tint, cfg.dark_mode).ok();
+        let make_glass_hwnd = |x: i32, y: i32, w: i32, h: i32, no_act: bool| -> HWND {
+            if gpu_engine.is_some() {
+                create_gpu_overlay_window(hinst.into(), class_name, x, y, w, h, no_act)
+            } else {
+                create_overlay_window(hinst.into(), class_name, x, y, w, h, no_act)
+            }
+        };
+
         let traffic_hwnd =
             create_overlay_window(hinst.into(), class_name, 12, 8, TRAFFIC_W, TRAFFIC_H, true);
         let (cc_x, cc_y) = clamped_popover_pos(top_hwnd, bar_h, 1.0);
-        let ctrl_hwnd =
-            create_overlay_window(hinst.into(), class_name, cc_x, cc_y, CC_W, CC_H, false);
-        let menu_hwnd = create_overlay_window(
-            hinst.into(),
-            class_name,
+        let ctrl_hwnd = make_glass_hwnd(cc_x, cc_y, CC_W, CC_H, false);
+        let menu_hwnd = make_glass_hwnd(
             (sw - SETTINGS_W) / 2,
             (sh - SETTINGS_H) / 2,
             SETTINGS_W,
             SETTINGS_H,
             false,
         );
-        let popover_hwnd =
-            create_overlay_window(hinst.into(), class_name, sw - 320, bar_h + 6, 276, 300, false);
+        let popover_hwnd = make_glass_hwnd(sw - 320, bar_h + 6, 276, 300, false);
         let tray_tip_hwnd =
             create_overlay_window(hinst.into(), class_name, sw - 400, bar_h + 5, 110, 24, true);
-        let spot_hwnd = create_overlay_window(
-            hinst.into(),
-            class_name,
+        let spot_hwnd = make_glass_hwnd(
             (sw - SPOT_W) / 2,
             (sh as f32 * 0.22) as i32,
             SPOT_W,
             360,
             false,
         );
-        let kb_hwnd = create_overlay_window(
-            hinst.into(),
-            class_name,
+        let kb_hwnd = make_glass_hwnd(
             (sw - KB_W) / 2,
             sh - KB_H - 92,
             KB_W,
@@ -3445,15 +3728,27 @@ fn main() {
         let eff_icon_sz = effective_icon_size(&dock_items, cfg.dock_icon_size, sw);
         let dock_w = dock_total_width(&dock_items, eff_icon_sz) + 64;
         let dock_pill_h = dock_pill_height(eff_icon_sz);
-        let dock_hwnd = create_overlay_window(
-            hinst.into(),
-            class_name,
+        let dock_h_win = dock_pill_h + DOCK_TOP_PAD + 8;
+        let dock_hwnd = make_glass_hwnd(
             (sw - dock_w) / 2,
             sh - (dock_pill_h + DOCK_TOP_PAD + DOCK_BOTTOM_MARGIN),
             dock_w,
-            dock_pill_h + DOCK_TOP_PAD + 8,
+            dock_h_win,
             true,
         );
+        let (gpu_dock, gpu_cc, gpu_menu, gpu_popover, gpu_spot, gpu_kb) =
+            if let Some(ref eng) = gpu_engine {
+                (
+                    eng.create_window(dock_hwnd, GpuGlassPreset::Dock, dock_w, dock_h_win).ok(),
+                    eng.create_window(ctrl_hwnd, GpuGlassPreset::ControlCenter, CC_W, CC_H).ok(),
+                    eng.create_window(menu_hwnd, GpuGlassPreset::Popover, SETTINGS_W, SETTINGS_H).ok(),
+                    eng.create_window(popover_hwnd, GpuGlassPreset::Popover, 276, 300).ok(),
+                    eng.create_window(spot_hwnd, GpuGlassPreset::Popover, SPOT_W, 360).ok(),
+                    eng.create_window(kb_hwnd, GpuGlassPreset::Popover, KB_W, KB_H).ok(),
+                )
+            } else {
+                (None, None, None, None, None, None)
+            };
         let dock_springs = vec![Spring::new(0.0, 28.0, 0.82); dock_items.len()];
 
         let top_bar = make_top_bar(top_hwnd, bar_h);
@@ -3490,14 +3785,19 @@ fn main() {
         let notifs = query_windows_notifications(&[]);
         let (mic_active, cam_active) = query_mic_camera_active();
         let (wallpaper_raw, wallpaper_backdrop, wallpaper_dock_backdrop, wallpaper_fp) =
-            match BackdropBuffer::decode_wallpaper_raw(sw, sh) {
-                Some(raw) => {
-                    let fp = raw.fp.clone();
-                    let bg = BackdropBuffer::from_raw_tinted(&raw, cfg.glass_tint);
-                    let dock_bg = BackdropBuffer::from_raw_dock_crystal(&raw, cfg.glass_tint);
-                    (Some(raw), Some(bg), Some(dock_bg), fp)
+            if gpu_engine.is_some() {
+                // Zero full-screen wallpaper bitmaps in RAM! GPU HostBackdropBrush reads live desktop directly.
+                (None, None, None, WallpaperFingerprint::default())
+            } else {
+                match BackdropBuffer::decode_wallpaper_raw(sw, sh) {
+                    Some(raw) => {
+                        let fp = raw.fp.clone();
+                        let bg = BackdropBuffer::from_raw_tinted(&raw, cfg.glass_tint);
+                        let dock_bg = BackdropBuffer::from_raw_dock_crystal(&raw, cfg.glass_tint);
+                        (Some(raw), Some(bg), Some(dock_bg), fp)
+                    }
+                    None => (None, None, None, WallpaperFingerprint::default()),
                 }
-                None => (None, None, None, WallpaperFingerprint::default()),
             };
         let wallpaper_pending = Arc::new(Mutex::new(None));
         let wallpaper_busy = Arc::new(AtomicBool::new(false));
@@ -3583,6 +3883,13 @@ fn main() {
             wallpaper_fp,
             wallpaper_pending,
             wallpaper_busy,
+            gpu_engine,
+            gpu_dock,
+            gpu_cc,
+            gpu_menu,
+            gpu_popover,
+            gpu_spot,
+            gpu_kb,
             cc_backdrop: None,
             menu_backdrop: None,
             last_menu_cap: Instant::now() - std::time::Duration::from_secs(5),

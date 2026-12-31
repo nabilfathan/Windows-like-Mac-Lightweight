@@ -55,6 +55,7 @@ pub enum NotchHit {
     CalendarArea,
     NotifDismiss0,
     NotifDismiss1,
+    NotifClearAll,
     NotifOpenCenter,
     NotifPrivacySettings,
     DropCopyUrl,
@@ -129,12 +130,26 @@ pub fn query_windows_notifications(local_events: &[String]) -> NotifFeed {
                                 for j in 0..n_el {
                                     if let Ok(el) = els.GetAt(j) {
                                         if let Ok(t) = el.Text() {
-                                            let ts = t.to_string();
-                                            if !ts.trim().is_empty() {
+                                            let ts: String = t
+                                                .to_string()
+                                                .chars()
+                                                .filter(|&ch| {
+                                                    ch.is_ascii()
+                                                        || ('\u{00C0}'..='\u{024F}').contains(&ch)
+                                                        || matches!(
+                                                            ch,
+                                                            '·' | '—' | '–' | '•' | '…' | '’' | '‘' | '“' | '”'
+                                                        )
+                                                })
+                                                .collect::<String>()
+                                                .split_whitespace()
+                                                .collect::<Vec<_>>()
+                                                .join(" ");
+                                            if !ts.is_empty() {
                                                 if !summary.is_empty() {
                                                     summary.push_str(" · ");
                                                 }
-                                                summary.push_str(ts.trim());
+                                                summary.push_str(&ts);
                                             }
                                         }
                                     }
@@ -197,6 +212,24 @@ pub fn dismiss_os_notification(id: u32) {
     }
     if let Ok(listener) = UserNotificationListener::Current() {
         let _ = listener.RemoveNotification(id);
+    }
+}
+
+/// Dismiss all active Windows OS toast notifications via official WinRT UserNotificationListener.
+pub fn dismiss_all_os_notifications() {
+    if let Ok(listener) = UserNotificationListener::Current() {
+        if let Ok(op) = listener.GetNotificationsAsync(NotificationKinds::Toast) {
+            if let Ok(vec) = op.get() {
+                let n = vec.Size().unwrap_or(0);
+                for i in 0..n {
+                    if let Ok(un) = vec.GetAt(i) {
+                        if let Ok(id) = un.Id() {
+                            let _ = listener.RemoveNotification(id);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -553,6 +586,9 @@ pub fn render_notch_window(
                 1,
                 if active { white } else { muted },
             );
+            if tk == NotchTab::Notifs && !ctx.notifs.items.is_empty() {
+                c.fill_circle((tx + tw - 7) as f32, 13.0, 2.5, blue);
+            }
         }
 
         // Right status readout + Settings Gear
@@ -708,7 +744,15 @@ pub fn render_notch_window(
                 let top_hl = Rgba::new(255, 255, 255, (34.0 * content_t) as u8);
 
                 c.draw_text("Notifications", nx + 2, 38, 160, 22, 12, 3, 0, white);
-                if ctx.notifs.access_note.is_some() {
+                if !ctx.notifs.items.is_empty() {
+                    let clr_bg = if ctx.hovered == NotchHit::NotifClearAll {
+                        Rgba::new(255, 69, 58, (195.0 * content_t) as u8)
+                    } else {
+                        surface
+                    };
+                    c.fill_rounded_rect((right - 170) as f32, 39.0, 68.0, 21.0, 10.5, clr_bg);
+                    c.draw_text("Clear All", right - 170, 39, 68, 21, 10, 2, 1, white);
+                } else if ctx.notifs.access_note.is_some() {
                     let p_bg = if ctx.hovered == NotchHit::NotifPrivacySettings { surface_hi } else { surface };
                     c.fill_rounded_rect((right - 170) as f32, 39.0, 68.0, 21.0, 10.5, p_bg);
                     c.draw_text("Access", right - 170, 39, 68, 21, 10, 2, 1, muted);
@@ -988,10 +1032,10 @@ pub fn hit_test_notch_window(lx: i32, ly: i32, t: f32, tab: NotchTab) -> NotchHi
         }
         NotchTab::Notifs => {
             if ly >= 35 && ly <= 59 {
-                if lx >= right - 172 && lx <= right - 94 {
-                    return NotchHit::NotifPrivacySettings;
+                if lx >= right - 172 && lx <= right - 98 {
+                    return NotchHit::NotifClearAll;
                 }
-                if lx >= right - 92 && lx <= right - 14 {
+                if lx >= right - 96 && lx <= right - 14 {
                     return NotchHit::NotifOpenCenter;
                 }
             }

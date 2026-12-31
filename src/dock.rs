@@ -1,5 +1,6 @@
 use crate::backdrop::BackdropBuffer;
 use crate::canvas::{Canvas, Rgba};
+use crate::gpu_glass::GlassCardRect;
 use crate::macos_icons;
 use crate::state::Config;
 use crate::theme::{Theme, TOKENS};
@@ -1135,8 +1136,23 @@ thread_local! {
     static DOCK_GLASS_CACHE: std::cell::RefCell<Option<DockGlassCache>> = const { std::cell::RefCell::new(None) };
 }
 
-pub fn render_dock(
-    hwnd: HWND,
+pub fn dock_window_pos(
+    screen_w: i32,
+    screen_h: i32,
+    items: &[DockItem],
+    cfg: &Config,
+    hide_offset_y: i32,
+) -> (i32, i32) {
+    let icon_size = effective_icon_size(items, cfg.dock_icon_size, screen_w);
+    let dock_h = dock_pill_height(icon_size);
+    let canvas_w = dock_total_width(items, icon_size) + 64;
+    let wx = (screen_w - canvas_w) / 2;
+    let wy = screen_h - dock_h - DOCK_TOP_PAD - DOCK_BOTTOM_MARGIN + hide_offset_y;
+    (wx, wy)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_dock_canvas(
     screen_w: i32,
     screen_h: i32,
     items: &[DockItem],
@@ -1145,7 +1161,7 @@ pub fn render_dock(
     cfg: &Config,
     hide_offset_y: i32,
     backdrop: Option<&BackdropBuffer>,
-) {
+) -> (Canvas, i32, i32, Vec<GlassCardRect>) {
     let theme = Theme::from_dark(cfg.dark_mode);
     let icon_size = effective_icon_size(items, cfg.dock_icon_size, screen_w);
     let dock_h = dock_pill_height(icon_size);
@@ -1157,9 +1173,10 @@ pub fn render_dock(
     let mut c = Canvas::new(canvas_w, canvas_h);
     let (pill_x, body_y, pill_w, pill_h) = dock_pill_rect(items, hover_scales, cfg);
     let pill_r = (pill_h * 0.36).clamp(19.0, 26.0);
+    let mut cards = vec![GlassCardRect::new(pill_x, body_y, pill_w, pill_h, pill_r)];
 
     // Exact-key optical Liquid Glass pill cache: bit-for-bit identical output, 0ms blit when
-    // pill geometry & wallpaper backdrop version match (avoids 113k+ SDF/refraction loops!).
+    // pill geometry matches. In GPU mode (backdrop == None), wx/wy don't affect the overlay!
     let cache_key = DockGlassKey {
         canvas_w,
         canvas_h,
@@ -1167,8 +1184,8 @@ pub fn render_dock(
         body_y_bits: body_y.to_bits(),
         pill_w_bits: pill_w.to_bits(),
         pill_h_bits: pill_h.to_bits(),
-        wx,
-        wy,
+        wx: if backdrop.is_some() { wx } else { 0 },
+        wy: if backdrop.is_some() { wy } else { 0 },
         dark_mode: cfg.dark_mode,
         backdrop_ver: backdrop.map(|b| b.version).unwrap_or(0),
     };
@@ -1236,6 +1253,7 @@ pub fn render_dock(
             // Pointer tip gently clears the top edge of the hovered icon
             let ty = (iy - 7.0 - th).max(2.0);
             let ptr_cx = icon_cx.clamp(tx as f32 + 16.0, (tx + tw) as f32 - 16.0);
+            cards.push(GlassCardRect::new(tx as f32, ty, tw as f32, th, th * 0.5));
             c.draw_dock_tooltip(tx as f32, ty, tw as f32, th, ptr_cx, wx, wy, backdrop, cfg.dark_mode);
             let fg = if cfg.dark_mode {
                 Rgba::rgb(252, 250, 247)
@@ -1268,6 +1286,23 @@ pub fn render_dock(
         x += sz + TOKENS.dock_gap as f32;
     }
 
+    (c, wx, wy, cards)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_dock(
+    hwnd: HWND,
+    screen_w: i32,
+    screen_h: i32,
+    items: &[DockItem],
+    hovered: i32,
+    hover_scales: &[f32],
+    cfg: &Config,
+    hide_offset_y: i32,
+    backdrop: Option<&BackdropBuffer>,
+) {
+    let (c, wx, wy, _) =
+        render_dock_canvas(screen_w, screen_h, items, hovered, hover_scales, cfg, hide_offset_y, backdrop);
     c.present(hwnd, wx, wy);
 }
 

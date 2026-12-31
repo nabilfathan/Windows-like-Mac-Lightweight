@@ -27,6 +27,8 @@ pub enum TopPopoverKind {
     Bluetooth { anchor_x: i32 },
     Sound { anchor_x: i32 },
     Battery { anchor_x: i32 },
+    TrayGrid { anchor_x: i32 },
+    PowerMenu { anchor_x: i32 },
     Notifications,
 }
 
@@ -56,9 +58,18 @@ pub enum PopoverHit {
     SoundSettings,
     BatterySettings,
     NotifDismiss(usize),
+    NotifClearAll,
     NotifCalendar,
     NotifOpenWin,
     NotifPrivacy,
+    TrayItem(usize),
+    TrayOpenWin,
+    PowerLock,
+    PowerSleep,
+    PowerRestart,
+    PowerShutdown,
+    PowerSignOut,
+    PowerRestoreWin,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -180,6 +191,7 @@ pub fn read_battery_details() -> BatteryDetails {
 pub struct TopPopoverState {
     pub kind: TopPopoverKind,
     pub hovered: PopoverHit,
+    pub power_confirm: Option<PopoverHit>,
     pub dragging_volume: bool,
     pub wifi_toggle_pos: f32,
     pub bt_toggle_pos: f32,
@@ -192,6 +204,7 @@ impl TopPopoverState {
         let s = Self {
             kind: TopPopoverKind::None,
             hovered: PopoverHit::None,
+            power_confirm: None,
             dragging_volume: false,
             wifi_toggle_pos: if wifi_on { 1.0 } else { 0.0 },
             bt_toggle_pos: if bt_on { 1.0 } else { 0.0 },
@@ -209,6 +222,7 @@ impl TopPopoverState {
     pub fn close(&mut self) {
         self.kind = TopPopoverKind::None;
         self.hovered = PopoverHit::None;
+        self.power_confirm = None;
         self.dragging_volume = false;
         self.open_t = 0.0;
     }
@@ -216,6 +230,7 @@ impl TopPopoverState {
     pub fn open(&mut self, kind: TopPopoverKind, cc: &ControlCenterState) {
         self.kind = kind;
         self.hovered = PopoverHit::None;
+        self.power_confirm = None;
         self.dragging_volume = false;
         // Start fully opaque so raw unblurred background NEVER flickers through frame 1!
         self.open_t = 1.0;
@@ -226,6 +241,7 @@ impl TopPopoverState {
         match kind {
             TopPopoverKind::Wifi { .. } => self.refresh_wifi_async(),
             TopPopoverKind::Bluetooth { .. } => self.refresh_bt_async(),
+            TopPopoverKind::TrayGrid { .. } => self.refresh_tray_apps_async(),
             TopPopoverKind::Sound { .. } => {
                 cc.refresh_volume_sync();
                 // Instant (<1ms) COM read right on open — no "Loading audio outputs..." flash!
@@ -235,7 +251,10 @@ impl TopPopoverState {
                     d.audio_loaded = true;
                 }
             }
-            TopPopoverKind::Battery { .. } | TopPopoverKind::Notifications | TopPopoverKind::None => {}
+            TopPopoverKind::Battery { .. }
+            | TopPopoverKind::PowerMenu { .. }
+            | TopPopoverKind::Notifications
+            | TopPopoverKind::None => {}
         }
     }
 
@@ -304,7 +323,14 @@ impl TopPopoverState {
             .map(|n| format!("{}:{}", n.id, n.text.len()))
             .collect::<Vec<_>>()
             .join(",");
-        format!("{}|{}|{}|{}|{}|{}", d.wifi_loaded as u8, wifi_s, bt_s, aud_s, d.notifs_accessible as u8, not_s)
+        let tray_s: String = d
+            .tray_apps
+            .iter()
+            .take(12)
+            .map(|t| t.exe_key.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("{}|{}|{}|{}|{}|{}|{}", d.wifi_loaded as u8, wifi_s, bt_s, aud_s, d.notifs_accessible as u8, not_s, tray_s)
     }
 
     pub fn step_anims(&mut self, dt: f32, wifi_on: bool, bt_on: bool) -> bool {
@@ -336,6 +362,16 @@ impl TopPopoverState {
         let (ax, w, h) = match self.kind {
             TopPopoverKind::None => return None,
             TopPopoverKind::Battery { anchor_x } => (anchor_x, 256, 152),
+            TopPopoverKind::TrayGrid { anchor_x } => {
+                let cnt = self
+                    .data
+                    .lock()
+                    .map(|d| d.tray_apps.len().min(12))
+                    .unwrap_or(0) as i32;
+                let rows = ((cnt.max(1) + 3) / 4).clamp(1, 3);
+                (anchor_x, 232, 92 + rows * 52)
+            }
+            TopPopoverKind::PowerMenu { anchor_x } => (anchor_x, 254, 240),
             TopPopoverKind::Notifications => {
                 let rows = self
                     .data
@@ -406,18 +442,58 @@ impl TopPopoverState {
                     PopoverHit::None
                 }
             }
+            TopPopoverKind::TrayGrid { .. } => {
+                if ly >= h - 40 {
+                    return PopoverHit::TrayOpenWin;
+                }
+                let cnt = self
+                    .data
+                    .lock()
+                    .map(|d| d.tray_apps.len().min(12))
+                    .unwrap_or(0);
+                if cnt > 0 && ly >= 42 && ly < h - 44 {
+                    let col = (lx - 14) / 51;
+                    let row = (ly - 42) / 52;
+                    if (0..4).contains(&col) && row >= 0 {
+                        let idx = (row * 4 + col) as usize;
+                        if idx < cnt {
+                            return PopoverHit::TrayItem(idx);
+                        }
+                    }
+                }
+                PopoverHit::None
+            }
+            TopPopoverKind::PowerMenu { .. } => {
+                let rows: [(i32, PopoverHit); 6] = [
+                    (12, PopoverHit::PowerLock),
+                    (46, PopoverHit::PowerSleep),
+                    (86, PopoverHit::PowerRestart),
+                    (120, PopoverHit::PowerShutdown),
+                    (154, PopoverHit::PowerSignOut),
+                    (196, PopoverHit::PowerRestoreWin),
+                ];
+                for (ry, hit) in rows {
+                    if ly >= ry && ly < ry + 32 {
+                        return hit;
+                    }
+                }
+                PopoverHit::None
+            }
             TopPopoverKind::Notifications => {
                 if ly >= h - 40 {
                     return PopoverHit::NotifOpenWin;
-                }
-                if (12..=188).contains(&ly) {
-                    return PopoverHit::NotifCalendar;
                 }
                 let (accessible, count) = self
                     .data
                     .lock()
                     .map(|d| (d.notifs_accessible, d.notifs.len().min(4)))
                     .unwrap_or((true, 0));
+                if count > 0 && (189..=212).contains(&ly) && lx >= w - 74 && lx <= w - 12 {
+                    return PopoverHit::NotifClearAll;
+                }
+                if (12..=188).contains(&ly) {
+                    return PopoverHit::NotifCalendar;
+                }
                 if count > 0 {
                     for i in 0..count {
                         let ry = 216 + (i as i32) * 52;
@@ -739,14 +815,24 @@ impl TopPopoverState {
                     }
                 }
 
-                // Live System Mini Readout + Notifications Divider
+                // Live System Mini Readout + Notifications Divider + Clear All pill
                 c.fill_rect(14, 186, w - 28, 1, theme.divider);
                 let sys_stats = crate::topbar::read_sys_stats();
                 let live_lbl = format!(
                     "Notifications  ·  RAM {}%  ·  BAT {}%",
                     sys_stats.ram_pct, sys_stats.battery_pct
                 );
-                draw_lbl(&mut c, &live_lbl, 16, 193, w - 32, 18, 11, 2, fg_sec);
+                let lbl_w = if data.notifs.is_empty() { w - 32 } else { w - 94 };
+                draw_lbl(&mut c, &live_lbl, 16, 193, lbl_w, 18, 11, 2, fg_sec);
+                if !data.notifs.is_empty() {
+                    let clr_bg = if self.hovered == PopoverHit::NotifClearAll {
+                        Rgba::new(255, 69, 58, 185)
+                    } else {
+                        Rgba::new(255, 255, 255, 24)
+                    };
+                    c.fill_rounded_rect((w - 72) as f32, 192.0, 58.0, 19.0, 9.5, clr_bg);
+                    c.draw_text("Clear All", w - 72, 192, 58, 19, 10, 2, 1, fg);
+                }
 
                 if data.notifs.is_empty() {
                     let msg = if data.notifs_accessible {
@@ -790,6 +876,103 @@ impl TopPopoverState {
                     draw_hover_row(&mut c, footer_line_y + 5, 30);
                 }
                 draw_lbl(&mut c, "Notification Center (Win+N)...", 16, footer_line_y + 10, w - 32, 20, 12, 1, fg);
+            }
+            TopPopoverKind::TrayGrid { .. } => {
+                let header = if let PopoverHit::TrayItem(idx) = self.hovered {
+                    data.tray_apps
+                        .get(idx)
+                        .map(|a| format!("{}  ·  Right-click menu", a.label))
+                        .unwrap_or_else(|| "System Tray".to_string())
+                } else {
+                    format!("System Tray ({})", data.tray_apps.len())
+                };
+                draw_lbl(&mut c, &header, 14, 12, w - 28, 22, 12, 2, fg);
+                c.fill_rect(14, 36, w - 28, 1, theme.divider);
+
+                if data.tray_apps.is_empty() {
+                    draw_lbl(&mut c, "No background tray apps detected", 14, 54, w - 28, 24, 11, 0, fg_sec);
+                } else {
+                    for (idx, app) in data.tray_apps.iter().take(12).enumerate() {
+                        let col = (idx % 4) as i32;
+                        let row = (idx / 4) as i32;
+                        let tx = 14 + col * 51;
+                        let ty = 44 + row * 52;
+                        let is_hov = self.hovered == PopoverHit::TrayItem(idx);
+                        let tile_bg = if is_hov {
+                            Rgba::new(255, 255, 255, if cfg.dark_mode { 42 } else { 150 })
+                        } else {
+                            Rgba::new(255, 255, 255, if cfg.dark_mode { 14 } else { 64 })
+                        };
+                        c.fill_rounded_rect(tx as f32, ty as f32, 44.0, 44.0, 11.0, tile_bg);
+                        if is_hov {
+                            c.stroke_rounded_rect(
+                                tx as f32,
+                                ty as f32,
+                                44.0,
+                                44.0,
+                                11.0,
+                                1.0,
+                                Rgba::new(240, 248, 255, 86),
+                            );
+                        }
+                        if let Some(sprite) = tray_app_sprite(&app.exe_key) {
+                            c.blit_scaled(&sprite, tx as f32 + 7.0, ty as f32 + 7.0, 30.0, 30.0);
+                        } else {
+                            let gx = tx as f32 + 22.0;
+                            let gy = ty as f32 + 22.0;
+                            match app.glyph {
+                                TrayGlyphKind::Gamepad => c.draw_gamepad_glyph(gx, gy, fg),
+                                TrayGlyphKind::Discord => c.draw_tray_discord_glyph(gx, gy, fg),
+                                TrayGlyphKind::Chat => c.draw_tray_chat_glyph(gx, gy, fg),
+                                TrayGlyphKind::Cloud => c.draw_tray_cloud_glyph(gx, gy, fg),
+                                TrayGlyphKind::Plane => c.draw_tray_plane_glyph(gx, gy, fg),
+                                TrayGlyphKind::Music => c.draw_tray_music_glyph(gx, gy, fg),
+                                TrayGlyphKind::DockBar => c.draw_tray_dockbar_glyph(gx, gy, fg),
+                                TrayGlyphKind::Nvidia => c.draw_tray_nvidia_glyph(gx, gy, Rgba::rgb(118, 185, 0)),
+                                TrayGlyphKind::Drop => c.draw_tray_drop_glyph(gx, gy, fg),
+                            }
+                        }
+                    }
+                }
+
+                c.fill_rect(14, footer_line_y, w - 28, 1, theme.divider);
+                if self.hovered == PopoverHit::TrayOpenWin {
+                    draw_hover_row(&mut c, footer_line_y + 5, 30);
+                }
+                draw_lbl(&mut c, "Windows Tray (Win+B)...", 14, footer_line_y + 10, w - 28, 20, 12, 1, fg);
+            }
+            TopPopoverKind::PowerMenu { .. } => {
+                let items: [(i32, PopoverHit, &str, &str, bool); 6] = [
+                    (12, PopoverHit::PowerLock, "Lock Screen", "Win+L", false),
+                    (46, PopoverHit::PowerSleep, "Sleep", "", false),
+                    (86, PopoverHit::PowerRestart, "Restart...", "Confirm Restart?", true),
+                    (120, PopoverHit::PowerShutdown, "Shut Down...", "Confirm Shut Down?", true),
+                    (154, PopoverHit::PowerSignOut, "Sign Out...", "Confirm Sign Out?", true),
+                    (196, PopoverHit::PowerRestoreWin, "Switch to Windows 11", "Ctrl+Alt+M", false),
+                ];
+                c.fill_rect(14, 81, w - 28, 1, theme.divider);
+                c.fill_rect(14, 190, w - 28, 1, theme.divider);
+                for (ry, hit, label, confirm_or_sc, is_danger) in items {
+                    let armed = self.power_confirm == Some(hit);
+                    let hov = self.hovered == hit;
+                    if armed {
+                        c.fill_rounded_rect(8.0, ry as f32, (w - 16) as f32, 30.0, 9.0, theme.danger);
+                    } else if hov {
+                        draw_hover_row(&mut c, ry, 30);
+                    }
+                    let txt = if armed && is_danger { confirm_or_sc } else { label };
+                    let col = if armed {
+                        Rgba::rgb(255, 255, 255)
+                    } else if hit == PopoverHit::PowerShutdown || hit == PopoverHit::PowerRestoreWin {
+                        if hov { Rgba::rgb(255, 110, 102) } else { theme.danger }
+                    } else {
+                        fg
+                    };
+                    draw_lbl(&mut c, txt, 16, ry + 4, w - 32, 22, 13, if armed { 2 } else { 1 }, col);
+                    if !is_danger && !confirm_or_sc.is_empty() {
+                        c.draw_text(confirm_or_sc, w - 82, ry + 4, 68, 22, 10, 0, 2, fg_sec);
+                    }
+                }
             }
             TopPopoverKind::Bluetooth { .. } => {
                 draw_lbl(&mut c, "Bluetooth", 16, 15, 160, 22, 13, 3, fg);
@@ -1282,16 +1465,22 @@ fn query_running_tray_apps() -> Vec<TrayAppInfo> {
     let candidates: &[(&str, &str, TrayGlyphKind, &str, &str)] = &[
         ("steam", "Steam", TrayGlyphKind::Gamepad, "steam://open/main", ""),
         ("discord", "Discord", TrayGlyphKind::Discord, "discord://", ""),
+        ("spotify", "Spotify", TrayGlyphKind::Music, "spotify:", ""),
         ("whatsapp.root", "WhatsApp", TrayGlyphKind::Chat, "whatsapp:", ""),
         ("whatsapp", "WhatsApp", TrayGlyphKind::Chat, "whatsapp:", ""),
-        ("onedrive", "OneDrive", TrayGlyphKind::Cloud, "explorer.exe", "shell:OneDrive"),
         ("telegram", "Telegram", TrayGlyphKind::Plane, "tg://", ""),
+        ("applemusic", "Apple Music", TrayGlyphKind::Music, "shell:AppsFolder\\AppleInc.AppleMusicWin_nzyj5cx40ttqa!App", ""),
         ("localsend_app", "LocalSend", TrayGlyphKind::Plane, "localsend_app.exe", ""),
-        ("spotify", "Spotify", TrayGlyphKind::Music, "spotify:", ""),
+        ("obs64", "OBS Studio", TrayGlyphKind::Drop, "obs64.exe", ""),
+        ("riotclientservices", "Riot Client", TrayGlyphKind::Gamepad, "RiotClientServices.exe", ""),
+        ("onedrive", "OneDrive", TrayGlyphKind::Cloud, "explorer.exe", "shell:OneDrive"),
         ("rainmeter", "Rainmeter", TrayGlyphKind::Drop, "Rainmeter.exe", ""),
         ("translucenttb", "TranslucentTB", TrayGlyphKind::DockBar, "TranslucentTB.exe", ""),
         ("nvidia overlay", "NVIDIA", TrayGlyphKind::Nvidia, "nvidia:", ""),
         ("nvcontainer", "NVIDIA", TrayGlyphKind::Nvidia, "nvidia:", ""),
+        ("securityhealthsystray", "Windows Security", TrayGlyphKind::Cloud, "windowsdefender:", ""),
+        ("powertoys", "PowerToys", TrayGlyphKind::DockBar, "PowerToys.exe", ""),
+        ("sharex", "ShareX", TrayGlyphKind::Drop, "ShareX.exe", ""),
     ];
 
     let script = "Get-Process -ErrorAction SilentlyContinue | Select-Object -ExpandProperty ProcessName -Unique";
@@ -1322,11 +1511,65 @@ fn query_running_tray_apps() -> Vec<TrayAppInfo> {
                 args: (*args).to_string(),
             });
         }
-        if found.len() >= 5 {
+        if found.len() >= 12 {
             break;
         }
     }
     found
+}
+
+fn tray_app_sprite(exe_key: &str) -> Option<Canvas> {
+    match exe_key.to_ascii_lowercase().as_str() {
+        "steam" => Some(crate::macos_icons::steam_icon()),
+        "discord" => Some(crate::macos_icons::discord_icon()),
+        "spotify" => Some(crate::macos_icons::spotify_icon()),
+        "whatsapp" | "whatsapp.root" => Some(crate::macos_icons::whatsapp_icon()),
+        "telegram" => Some(crate::macos_icons::telegram_icon()),
+        "applemusic" => Some(crate::macos_icons::apple_music_icon()),
+        "localsend_app" => Some(crate::macos_icons::localsend_icon()),
+        "obs64" => Some(crate::macos_icons::obs_icon()),
+        "riotclientservices" => Some(crate::macos_icons::riot_icon()),
+        _ => None,
+    }
+}
+
+/// Real Windows Power actions for the SupremacyUI-style Top Bar Power menu.
+pub fn execute_power_lock() {
+    #[link(name = "user32")]
+    extern "system" {
+        fn LockWorkStation() -> i32;
+    }
+    unsafe {
+        let _ = LockWorkStation();
+    }
+}
+
+pub fn execute_power_sleep() {
+    let _ = Command::new("rundll32.exe")
+        .args(["powrprof.dll,SetSuspendState", "0,1,0"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+}
+
+pub fn execute_power_restart() {
+    let _ = Command::new("shutdown")
+        .args(["/r", "/t", "0"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+}
+
+pub fn execute_power_shutdown() {
+    let _ = Command::new("shutdown")
+        .args(["/s", "/t", "0"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+}
+
+pub fn execute_power_sign_out() {
+    let _ = Command::new("shutdown")
+        .args(["/l"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
 }
 
 /// Focus an existing window belonging to `exe_key` if present, otherwise launch via shell.

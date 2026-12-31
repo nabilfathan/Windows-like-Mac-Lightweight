@@ -26,6 +26,7 @@ pub enum TopBarAction {
     OpenHelpMenu(i32),
     OpenTrayApp(usize),
     ToggleTrayExpand,
+    OpenTrayGrid(i32),
     OpenWifi(i32),
     OpenBluetooth(i32),
     OpenSound(i32),
@@ -34,6 +35,7 @@ pub enum TopBarAction {
     OpenInputLang,
     OpenSearch,
     OpenControls,
+    OpenPowerMenu(i32),
     OpenClock,
 }
 
@@ -48,6 +50,7 @@ pub struct TopBarLive {
     pub input_lang: [u8; 2],
     pub search_open: bool,
     pub keyboard_open: bool,
+    pub notif_count: usize,
 }
 
 impl Default for TopBarLive {
@@ -62,6 +65,7 @@ impl Default for TopBarLive {
             input_lang: *b"EN",
             search_open: false,
             keyboard_open: false,
+            notif_count: 0,
         }
     }
 }
@@ -218,10 +222,11 @@ fn right_slots(
         rx -= 2;
     };
 
-    push(126, |_| TopBarAction::OpenClock);
+    push(132, |_| TopBarAction::OpenClock);
+    push(24, TopBarAction::OpenPowerMenu);
     push(26, |_| TopBarAction::OpenControls);
     push(24, |_| TopBarAction::OpenSearch);
-    push(28, |_| TopBarAction::OpenInputLang);
+    push(26, |_| TopBarAction::OpenInputLang);
     push(58, TopBarAction::OpenPower);
     if media_playing {
         push(24, |_| TopBarAction::ToggleMediaPlay);
@@ -229,7 +234,7 @@ fn right_slots(
     push(24, TopBarAction::OpenSound);
     push(22, TopBarAction::OpenBluetooth);
     push(24, TopBarAction::OpenWifi);
-    push(24, |_| TopBarAction::ToggleTrayExpand);
+    push(24, TopBarAction::OpenTrayGrid);
 
     if tray_expanded {
         for i in (0..tray_count.min(5)).rev() {
@@ -379,10 +384,18 @@ pub fn render_topbar(
                 let is_act = matches!(live.active_popover, TopPopoverKind::Notifications);
                 draw_bar_hover(&mut c, slot.x, slot.w, bar_h, is_hov, is_act, cfg.dark_mode, true);
                 if cfg.dark_mode {
-                    c.draw_text_shadow(&stats.mac_datetime, slot.x, 0, slot.w, bar_h, 12, 1, 1, fg);
+                    c.draw_text_shadow(&stats.mac_datetime, slot.x, 0, slot.w - 6, bar_h, 12, 1, 1, fg);
                 } else {
-                    c.draw_text(&stats.mac_datetime, slot.x, 0, slot.w, bar_h, 12, 1, 1, fg);
+                    c.draw_text(&stats.mac_datetime, slot.x, 0, slot.w - 6, bar_h, 12, 1, 1, fg);
                 }
+                if live.notif_count > 0 {
+                    c.fill_circle((slot.x + slot.w - 5) as f32, mid_y, 2.7, theme.accent);
+                }
+            }
+            TopBarAction::OpenPowerMenu(_) => {
+                let is_act = matches!(live.active_popover, TopPopoverKind::PowerMenu { .. });
+                draw_bar_hover(&mut c, slot.x, slot.w, bar_h, is_hov, is_act, cfg.dark_mode, false);
+                c.draw_power_icon(slot.x as f32 + slot.w as f32 * 0.5, mid_y, fg);
             }
             TopBarAction::OpenControls => {
                 draw_bar_hover(&mut c, slot.x, slot.w, bar_h, is_hov, cc_open, cfg.dark_mode, false);
@@ -463,6 +476,11 @@ pub fn render_topbar(
                     mid_y + 4.8,
                     if live.wifi_on { fg } else { fg_dim },
                 );
+            }
+            TopBarAction::OpenTrayGrid(_) => {
+                let is_act = matches!(live.active_popover, TopPopoverKind::TrayGrid { .. });
+                draw_bar_hover(&mut c, slot.x, slot.w, bar_h, is_hov, is_act, cfg.dark_mode, false);
+                c.draw_tray_grid_icon(slot.x as f32 + slot.w as f32 * 0.5, mid_y, fg_muted);
             }
             TopBarAction::ToggleTrayExpand => {
                 draw_bar_hover(

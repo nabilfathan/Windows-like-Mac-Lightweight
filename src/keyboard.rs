@@ -203,6 +203,17 @@ impl VirtualKeyboardState {
         (c, wx, wy)
     }
 
+    pub fn glass_cards(&self) -> Vec<crate::gpu_glass::GlassCardRect> {
+        let (_, _, w, h) = self.bounds();
+        vec![crate::gpu_glass::GlassCardRect::new(
+            2.0,
+            2.0,
+            (w - 4) as f32,
+            (h - 4) as f32,
+            22.0,
+        )]
+    }
+
     pub fn present_frame(&self, hwnd: HWND, cfg: &Config, input_lang: &str, t: f32) {
         let tc = t.clamp(0.0, 1.0);
         let alpha = (tc * 255.0).round() as u8;

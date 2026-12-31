@@ -1,5 +1,6 @@
 use crate::backdrop::BackdropBuffer;
 use crate::canvas::{Canvas, Rgba};
+use crate::gpu_glass::GlassCardRect;
 use crate::icons::decode_image_bytes_to_canvas;
 use crate::state::{read_nearby_share_enabled, write_nearby_share_enabled, Config};
 use crate::theme::{tabular_time, Theme, TOKENS};
@@ -687,6 +688,26 @@ const COL_W: f32 = 152.0;
 const RIGHT_X: f32 = 176.0;
 const RIGHT_W: f32 = 156.0;
 const FULL_W: f32 = 320.0;
+
+/// Exact per-card GPU HostBackdrop clip geometry matching all 14 floating Control Center modules.
+pub fn control_center_glass_cards() -> Vec<GlassCardRect> {
+    vec![
+        GlassCardRect::new(LEFT_X, 8.0, COL_W, 68.0, 34.0),         // Wi-Fi pill
+        GlassCardRect::new(15.0, 89.0, 62.0, 62.0, 31.0),           // Bluetooth circle
+        GlassCardRect::new(99.0, 89.0, 62.0, 62.0, 31.0),           // AirDrop circle
+        GlassCardRect::new(RIGHT_X, 8.0, RIGHT_W, 146.0, 28.0),     // Now Playing card
+        GlassCardRect::new(LEFT_X, 166.0, COL_W, 66.0, 33.0),       // Focus pill
+        GlassCardRect::new(178.0, 168.0, 62.0, 62.0, 31.0),         // Traffic Lights circle
+        GlassCardRect::new(268.0, 168.0, 62.0, 62.0, 31.0),         // Dock Auto-Hide circle
+        GlassCardRect::new(LEFT_X, 244.0, FULL_W, 68.0, 24.0),      // Display slider card
+        GlassCardRect::new(LEFT_X, 324.0, FULL_W, 68.0, 24.0),      // Sound slider card
+        GlassCardRect::new(15.0, 407.0, 62.0, 62.0, 31.0),          // Theme circle
+        GlassCardRect::new(99.0, 407.0, 62.0, 62.0, 31.0),          // Calc circle
+        GlassCardRect::new(183.0, 407.0, 62.0, 62.0, 31.0),         // Timer circle
+        GlassCardRect::new(267.0, 407.0, 62.0, 62.0, 31.0),         // Capture circle
+        GlassCardRect::new(106.0, 488.0, 132.0, 28.0, TOKENS.r_pill.min(14.0)), // Settings pill
+    ]
+}
 
 const DISP_SLIDER_X: f32 = 46.0;
 const DISP_SLIDER_W: f32 = 250.0;

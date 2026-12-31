@@ -2,6 +2,7 @@ use crate::appbar::{screen_height, screen_width};
 use crate::backdrop::BackdropBuffer;
 use crate::canvas::{Canvas, Rgba};
 use crate::dock::{DockItem, DOCK_APP_CATALOG};
+use crate::gpu_glass::GlassCardRect;
 use crate::state::Config;
 use crate::theme::{Theme, TOKENS};
 use crate::toggle::{ToggleKey, ToggleSwitch};
@@ -536,6 +537,31 @@ impl GlassOverlayState {
         Some((c, *x, *y))
     }
 
+    pub fn glass_cards(&self) -> Vec<GlassCardRect> {
+        match &self.kind {
+            GlassOverlayKind::Hidden => Vec::new(),
+            GlassOverlayKind::PopupMenu { w, h, pointer_x, .. } => {
+                let panel_h = if pointer_x.is_some() { *h - 9 } else { *h };
+                vec![GlassCardRect::new(
+                    2.0,
+                    2.0,
+                    (*w - 4) as f32,
+                    (panel_h - 4) as f32,
+                    TOKENS.r_menu,
+                )]
+            }
+            GlassOverlayKind::SettingsPanel { .. } => {
+                vec![GlassCardRect::new(
+                    2.0,
+                    2.0,
+                    (SETTINGS_W - 4) as f32,
+                    (SETTINGS_H - 4) as f32,
+                    14.0,
+                )]
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn render(
         &self,
@@ -549,15 +575,28 @@ impl GlassOverlayState {
         if master_alpha <= 2 {
             return;
         }
+        let is_popup = matches!(self.kind, GlassOverlayKind::PopupMenu { .. });
+        if let Some((c, x, y)) = self.render_overlay_canvas(cfg, backdrop, wallpaper_bg, dock_items) {
+            let slide = if is_popup {
+                ((255 - master_alpha) as f32 / 255.0 * 9.0).round() as i32
+            } else {
+                0
+            };
+            c.present_alpha(hwnd, x, y - slide, master_alpha);
+        }
+    }
+
+    pub fn render_overlay_canvas(
+        &self,
+        cfg: &Config,
+        backdrop: Option<&BackdropBuffer>,
+        wallpaper_bg: Option<&BackdropBuffer>,
+        dock_items: &[DockItem],
+    ) -> Option<(Canvas, i32, i32)> {
         let theme = Theme::from_dark(cfg.dark_mode);
         match &self.kind {
-            GlassOverlayKind::Hidden => {}
-            GlassOverlayKind::PopupMenu { .. } => {
-                if let Some((c, x, y)) = self.render_to_canvas(cfg, backdrop) {
-                    let slide = ((255 - master_alpha) as f32 / 255.0 * 9.0).round() as i32;
-                    c.present_alpha(hwnd, x, y - slide, master_alpha);
-                }
-            }
+            GlassOverlayKind::Hidden => None,
+            GlassOverlayKind::PopupMenu { .. } => self.render_to_canvas(cfg, backdrop),
             GlassOverlayKind::SettingsPanel {
                 x,
                 y,
@@ -890,8 +929,7 @@ impl GlassOverlayState {
                             if on { txt_main } else { txt_sub },
                         );
                     }
-                    c.present_alpha(hwnd, *x, *y, master_alpha);
-                    return;
+                    return Some((c, *x, *y));
                 }
 
                 if *tab == SettingsTab::DesktopDock {
@@ -1195,7 +1233,7 @@ impl GlassOverlayState {
                     SettingsTab::DesktopDock => {}
                 }
 
-                c.present_alpha(hwnd, *x, *y, master_alpha);
+                Some((c, *x, *y))
             }
         }
     }
