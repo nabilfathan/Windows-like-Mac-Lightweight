@@ -4,7 +4,8 @@ use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT, DWMWCP_ROUND,
+    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_DEFAULT, DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
@@ -14,9 +15,9 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, IsIconic, IsWindowVisible, IsZoomed, PostMessageW,
-    ShowWindow, GWL_EXSTYLE, GWL_STYLE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_CLOSE,
-    WS_CAPTION, WS_EX_TOOLWINDOW, WS_VISIBLE,
+    GetWindowTextLengthW, GetWindowTextW, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+    PostMessageW, ShowWindow, GWL_EXSTYLE, GWL_STYLE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+    WM_CLOSE, WS_CAPTION, WS_EX_TOOLWINDOW, WS_VISIBLE,
 };
 
 /// Detect true fullscreen games (e.g. Valorant, CS2, exclusive/borderless D3D) and
@@ -59,6 +60,11 @@ pub fn is_fullscreen_active(own_hwnds: &[HWND]) -> bool {
                 "screenclippinghost.exe"
                     | "snippingtool.exe"
                     | "shellexperiencehost.exe"
+                    | "startmenuexperiencehost.exe"
+                    | "searchhost.exe"
+                    | "searchapp.exe"
+                    | "shellhost.exe"
+                    | "lockapp.exe"
                     | "sharex.exe"
                     | "lightshot.exe"
                     | "greenshot.exe"
@@ -388,6 +394,69 @@ pub fn handle_traffic_click(target: HWND, dot_idx: i32) {
     }
 }
 
+fn is_window_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked: u32 = 0;
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut std::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+    }
+}
+
+fn hwnd_class_name(hwnd: HWND) -> String {
+    let mut cls_buf = [0u16; 96];
+    let len = unsafe { GetClassNameW(hwnd, &mut cls_buf) };
+    if len <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&cls_buf[..len as usize])
+}
+
+/// Returns true when the foreground HWND is the Windows Desktop (`Progman` / `WorkerW`)
+/// or an OS shell surface (Start Menu, Taskbar, Lock Screen, Search) rather than an app window.
+pub fn is_desktop_or_shell_hwnd(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return true;
+    }
+    let cls = hwnd_class_name(hwnd);
+    if matches!(
+        cls.as_str(),
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "NotifyIconOverflowWindow"
+            | "TopLevelWindowForOverflowXamlIsland"
+            | "Windows.UI.Core.CoreWindow"
+            | "XamlExplorerHostIslandWindow"
+    ) {
+        return true;
+    }
+    if let Some(exe) = get_hwnd_exe_full(hwnd) {
+        let base = exe.rsplit('\\').next().unwrap_or("").to_lowercase();
+        if matches!(
+            base.as_str(),
+            "lockapp.exe"
+                | "searchhost.exe"
+                | "searchapp.exe"
+                | "startmenuexperiencehost.exe"
+                | "shellexperiencehost.exe"
+                | "shellhost.exe"
+                | "textinputhost.exe"
+                | "screenclippinghost.exe"
+                | "macy-shell.exe"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn is_valid_foreground(hwnd: HWND, own_hwnds: &[HWND]) -> bool {
     if hwnd.0.is_null() {
         return false;
@@ -396,7 +465,7 @@ pub fn is_valid_foreground(hwnd: HWND, own_hwnds: &[HWND]) -> bool {
         return false;
     }
     unsafe {
-        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+        if !IsWindow(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
             return false;
         }
         let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
@@ -404,8 +473,24 @@ pub fn is_valid_foreground(hwnd: HWND, own_hwnds: &[HWND]) -> bool {
             return false;
         }
     }
+    if is_window_cloaked(hwnd) || is_desktop_or_shell_hwnd(hwnd) {
+        return false;
+    }
     let title = get_window_title(hwnd);
-    !title.is_empty() && title != "Program Manager" && title != "Windows Input Experience"
+    if title.is_empty() {
+        return false;
+    }
+    let tl = title.to_lowercase();
+    !matches!(
+        tl.as_str(),
+        "program manager"
+            | "windows input experience"
+            | "windows default lock screen"
+            | "default ime"
+            | "msctfime ui"
+            | "search"
+            | "start"
+    )
 }
 
 pub fn get_foreground() -> HWND {

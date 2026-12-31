@@ -1656,51 +1656,102 @@ pub fn build_apple_menu(cfg: &Config) -> Vec<GlassMenuEntry> {
     ]
 }
 
-pub fn build_app_menu(active_app: &str) -> Vec<GlassMenuEntry> {
+pub fn build_app_menu(active_app: &str, active_exe: &str) -> Vec<GlassMenuEntry> {
+    if detect_app_category(active_app, active_exe) == AppCategory::Desktop {
+        return vec![
+            entry("MacyShell Settings...", "", false, false, false, MenuCommand::OpenSettingsTab(SettingsTab::General)),
+            entry("Appearance & Glass...", "", false, false, false, MenuCommand::OpenSettingsTab(SettingsTab::Appearance)),
+            entry("Desktop & Dock...", "", false, false, false, MenuCommand::OpenSettingsTab(SettingsTab::DesktopDock)),
+            entry("Control Center", "", false, true, false, MenuCommand::OpenControlCenter),
+            entry("Switch to Windows 11", "Ctrl+Alt+M", false, true, true, MenuCommand::RestoreWin11),
+        ];
+    }
     let app_lbl = if active_app.is_empty() { "Window" } else { active_app };
     vec![
         entry(&format!("Minimize {}", app_lbl), "", false, false, false, MenuCommand::WinMinimize),
         entry("Zoom / Maximize", "", false, false, false, MenuCommand::WinMaximize),
         entry(&format!("Close {}", app_lbl), "Alt+F4", false, true, true, MenuCommand::WinClose),
-        entry("MacyShell Preferences...", "", false, true, false, MenuCommand::OpenSettingsTab(SettingsTab::General)),
     ]
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AppCategory {
+    Desktop,
     Ide,
     Browser,
     Explorer,
     Terminal,
+    Office,
+    Creative,
+    Messaging,
     Media,
     Generic,
 }
 
 fn detect_app_category(active_app: &str, active_exe: &str) -> AppCategory {
-    let exe = active_exe.to_ascii_lowercase();
-    let app = active_app.to_ascii_lowercase();
+    let exe = active_exe.trim().to_ascii_lowercase();
+    let app = active_app.trim().to_ascii_lowercase();
+    if app.is_empty() || app == "desktop" || (exe.is_empty() && app != "libraries" && app != "file explorer") {
+        return AppCategory::Desktop;
+    }
     if exe.contains("antigravity")
         || exe == "code.exe"
         || exe == "cursor.exe"
         || app.contains("antigravity")
         || app.contains("vs code")
         || app.contains("visual studio code")
+        || app.contains("cursor")
     {
         AppCategory::Ide
-    } else if matches!(exe.as_str(), "brave.exe" | "chrome.exe" | "msedge.exe" | "firefox.exe" | "arc.exe" | "zen.exe")
-        || app.contains("brave")
+    } else if matches!(
+        exe.as_str(),
+        "brave.exe" | "chrome.exe" | "msedge.exe" | "firefox.exe" | "arc.exe" | "zen.exe" | "opera.exe"
+    ) || app.contains("brave")
         || app.contains("chrome")
         || app.contains("edge")
         || app.contains("firefox")
     {
         AppCategory::Browser
-    } else if exe == "explorer.exe" || app.contains("explorer") || app.contains("libraries") {
+    } else if exe == "explorer.exe" || app.contains("explorer") || app == "libraries" {
         AppCategory::Explorer
-    } else if matches!(exe.as_str(), "windowsterminal.exe" | "wt.exe" | "powershell.exe" | "pwsh.exe" | "cmd.exe")
-        || app.contains("terminal")
+    } else if matches!(
+        exe.as_str(),
+        "windowsterminal.exe" | "wt.exe" | "powershell.exe" | "pwsh.exe" | "cmd.exe"
+    ) || app.contains("terminal")
         || app.contains("powershell")
     {
         AppCategory::Terminal
+    } else if matches!(
+        exe.as_str(),
+        "winword.exe" | "excel.exe" | "powerpnt.exe" | "onenote.exe" | "notepad.exe" | "notion.exe"
+    ) || matches!(app.as_str(), "word" | "excel" | "powerpoint" | "onenote" | "notepad" | "notion")
+    {
+        AppCategory::Office
+    } else if matches!(
+        exe.as_str(),
+        "photoshop.exe"
+            | "illustrator.exe"
+            | "afterfx.exe"
+            | "adobe premiere pro.exe"
+            | "blender.exe"
+            | "figma.exe"
+            | "capcut.exe"
+            | "resolve.exe"
+            | "mspaint.exe"
+    ) || app.contains("photoshop")
+        || app.contains("after effects")
+        || app.contains("blender")
+        || app.contains("figma")
+        || app.contains("capcut")
+        || app.contains("davinci")
+    {
+        AppCategory::Creative
+    } else if matches!(
+        exe.as_str(),
+        "discord.exe" | "whatsapp.exe" | "whatsapp.root.exe" | "telegram.exe" | "slack.exe" | "teams.exe" | "ms-teams.exe"
+    ) || matches!(app.as_str(), "discord" | "whatsapp" | "telegram" | "slack" | "teams")
+    {
+        AppCategory::Messaging
     } else if matches!(exe.as_str(), "spotify.exe" | "applemusic.exe" | "vlc.exe")
         || app.contains("spotify")
         || app.contains("apple music")
@@ -1712,11 +1763,34 @@ fn detect_app_category(active_app: &str, active_exe: &str) -> AppCategory {
     }
 }
 
+/// Returns ONLY the Top Bar menu indices (0=File, 1=Edit, 2=View, 3=Go, 4=Window, 5=Help)
+/// that have real, functional actions in the current context (Desktop vs specific active app).
+pub fn visible_topbar_menu_indices(active_app: &str, active_exe: &str) -> &'static [usize] {
+    match detect_app_category(active_app, active_exe) {
+        AppCategory::Desktop => &[0, 2, 3, 5],       // File, View (MacyShell), Go (Folders), Help (MacyShell)
+        AppCategory::Ide => &[0, 1, 2, 3, 4],        // File, Edit, View, Go, Window
+        AppCategory::Browser => &[0, 1, 2, 3, 4],    // File, Edit, View, Go, Window
+        AppCategory::Explorer => &[0, 1, 2, 3, 4],   // File, Edit, View, Go, Window
+        AppCategory::Terminal => &[0, 1, 2, 4],      // File, Edit, View, Window
+        AppCategory::Office => &[0, 1, 2, 4],        // File, Edit, View, Window
+        AppCategory::Creative => &[0, 1, 2, 4],      // File, Edit, View, Window
+        AppCategory::Messaging => &[1, 2, 4],        // Edit, View, Window
+        AppCategory::Media => &[1, 2, 4],            // Edit (Playback), View, Window
+        AppCategory::Generic => &[1, 4],             // Edit (Copy/Paste/Select All), Window
+    }
+}
+
 pub fn build_topbar_menu(menu_idx: usize, active_app: &str, active_exe: &str, cfg: &Config) -> Vec<GlassMenuEntry> {
     let cat = detect_app_category(active_app, active_exe);
     match menu_idx {
-        // File — exact shortcuts per active app category!
+        // 0: File — strictly actions that genuinely work in the active context
         0 => match cat {
+            AppCategory::Desktop => vec![
+                entry("New Explorer Window", "", false, false, false, MenuCommand::GoLibraries),
+                entry("Open Desktop Folder", "", false, false, false, MenuCommand::GoDesktop),
+                entry("Open Downloads", "", false, false, false, MenuCommand::GoDownloads),
+                entry("Open MacyDrop Folder", "", false, true, false, MenuCommand::GoMacyDrop),
+            ],
             AppCategory::Ide => vec![
                 entry("New File", "Ctrl+N", false, false, false, MenuCommand::SendCtrl(0x4E)),
                 entry("New Window", "Ctrl+Shift+N", false, false, false, MenuCommand::SendCtrlShift(0x4E)),
@@ -1746,20 +1820,18 @@ pub fn build_topbar_menu(menu_idx: usize, active_app: &str, active_exe: &str, cf
                 entry("New Window", "Ctrl+Shift+N", false, false, false, MenuCommand::SendCtrlShift(0x4E)),
                 entry("Close Tab", "Ctrl+Shift+W", false, true, false, MenuCommand::SendCtrlShift(0x57)),
             ],
-            AppCategory::Media => vec![
-                entry("Open Media...", "Ctrl+O", false, false, false, MenuCommand::SendCtrl(0x4F)),
-                entry("Close Window", "Alt+F4", false, true, true, MenuCommand::WinClose),
-            ],
-            AppCategory::Generic => vec![
+            AppCategory::Office | AppCategory::Creative => vec![
                 entry("New", "Ctrl+N", false, false, false, MenuCommand::SendCtrl(0x4E)),
                 entry("Open...", "Ctrl+O", false, false, false, MenuCommand::SendCtrl(0x4F)),
                 entry("Save", "Ctrl+S", false, true, false, MenuCommand::SendCtrl(0x53)),
-                entry("Print...", "Ctrl+P", false, false, false, MenuCommand::SendCtrl(0x50)),
+                entry("Save As...", "Ctrl+Shift+S", false, false, false, MenuCommand::SendCtrlShift(0x53)),
                 entry("Close Window", "Alt+F4", false, true, true, MenuCommand::WinClose),
             ],
+            _ => Vec::new(),
         },
-        // Edit — exact shortcuts per active app category!
+        // 1: Edit — strictly actions that genuinely work in the active app
         1 => match cat {
+            AppCategory::Desktop => Vec::new(),
             AppCategory::Ide => vec![
                 entry("Undo", "Ctrl+Z", false, false, false, MenuCommand::SendCtrl(0x5A)),
                 entry("Redo", "Ctrl+Y", false, false, false, MenuCommand::SendCtrl(0x59)),
@@ -1790,7 +1862,15 @@ pub fn build_topbar_menu(menu_idx: usize, active_app: &str, active_exe: &str, cf
                 entry("Next Track", "", false, false, false, MenuCommand::MediaNext),
                 entry("Mute / Unmute", "", false, true, false, MenuCommand::MediaMute),
             ],
-            _ => vec![
+            AppCategory::Creative => vec![
+                entry("Undo", "Ctrl+Z", false, false, false, MenuCommand::SendCtrl(0x5A)),
+                entry("Redo", "Ctrl+Shift+Z", false, false, false, MenuCommand::SendCtrlShift(0x5A)),
+                entry("Cut", "Ctrl+X", false, true, false, MenuCommand::SendCtrl(0x58)),
+                entry("Copy", "Ctrl+C", false, false, false, MenuCommand::SendCtrl(0x43)),
+                entry("Paste", "Ctrl+V", false, false, false, MenuCommand::SendCtrl(0x56)),
+                entry("Select All", "Ctrl+A", false, true, false, MenuCommand::SendCtrl(0x41)),
+            ],
+            AppCategory::Office | AppCategory::Browser => vec![
                 entry("Undo", "Ctrl+Z", false, false, false, MenuCommand::SendCtrl(0x5A)),
                 entry("Redo", "Ctrl+Y", false, false, false, MenuCommand::SendCtrl(0x59)),
                 entry("Cut", "Ctrl+X", false, true, false, MenuCommand::SendCtrl(0x58)),
@@ -1798,11 +1878,30 @@ pub fn build_topbar_menu(menu_idx: usize, active_app: &str, active_exe: &str, cf
                 entry("Paste", "Ctrl+V", false, false, false, MenuCommand::SendCtrl(0x56)),
                 entry("Select All", "Ctrl+A", false, true, false, MenuCommand::SendCtrl(0x41)),
                 entry("Find...", "Ctrl+F", false, false, false, MenuCommand::SendCtrl(0x46)),
-                entry("Clipboard History", "Win+V", false, true, false, MenuCommand::ClipboardHistory),
+            ],
+            AppCategory::Messaging => vec![
+                entry("Undo", "Ctrl+Z", false, false, false, MenuCommand::SendCtrl(0x5A)),
+                entry("Cut", "Ctrl+X", false, true, false, MenuCommand::SendCtrl(0x58)),
+                entry("Copy", "Ctrl+C", false, false, false, MenuCommand::SendCtrl(0x43)),
+                entry("Paste", "Ctrl+V", false, false, false, MenuCommand::SendCtrl(0x56)),
+                entry("Select All", "Ctrl+A", false, true, false, MenuCommand::SendCtrl(0x41)),
+                entry("Find...", "Ctrl+F", false, false, false, MenuCommand::SendCtrl(0x46)),
+            ],
+            AppCategory::Generic => vec![
+                entry("Copy", "Ctrl+C", false, false, false, MenuCommand::SendCtrl(0x43)),
+                entry("Paste", "Ctrl+V", false, false, false, MenuCommand::SendCtrl(0x56)),
+                entry("Select All", "Ctrl+A", false, true, false, MenuCommand::SendCtrl(0x41)),
             ],
         },
-        // View — exact shortcuts per active app category!
+        // 2: View — MacyShell toggles ONLY on Desktop; pure app view actions inside apps!
         2 => match cat {
+            AppCategory::Desktop => vec![
+                entry("Show Aya Notch", "", cfg.notch_enabled, false, false, MenuCommand::ToggleKeyCmd(ToggleKey::Notch)),
+                entry("Show Floating Dock", "", cfg.dock_enabled, false, false, MenuCommand::ToggleKeyCmd(ToggleKey::Dock)),
+                entry("Traffic Lights Overlay", "Alt+Shift+T", cfg.traffic_lights_enabled, true, false, MenuCommand::ToggleKeyCmd(ToggleKey::TrafficLights)),
+                entry("DWM Rounded Corners", "", cfg.rounded_corners_enabled, false, false, MenuCommand::ToggleKeyCmd(ToggleKey::RoundedCorners)),
+                entry("Dark Liquid Glass", "", cfg.dark_mode, true, false, MenuCommand::ToggleKeyCmd(ToggleKey::DarkMode)),
+            ],
             AppCategory::Ide => vec![
                 entry("Command Palette...", "Ctrl+Shift+P", false, false, false, MenuCommand::SendCtrlShift(0x50)),
                 entry("Toggle Sidebar", "Ctrl+B", false, true, false, MenuCommand::SendCtrl(0x42)),
@@ -1810,8 +1909,6 @@ pub fn build_topbar_menu(menu_idx: usize, active_app: &str, active_exe: &str, cf
                 entry("Zoom In", "Ctrl++", false, true, false, MenuCommand::SendCtrl(0xBB)),
                 entry("Zoom Out", "Ctrl+-", false, false, false, MenuCommand::SendCtrl(0xBD)),
                 entry("Toggle Full Screen", "F11", false, true, false, MenuCommand::SendF11),
-                entry("Show Floating Dock", "", cfg.dock_enabled, true, false, MenuCommand::ToggleKeyCmd(ToggleKey::Dock)),
-                entry("Dark Liquid Glass", "", cfg.dark_mode, false, false, MenuCommand::ToggleKeyCmd(ToggleKey::DarkMode)),
             ],
             AppCategory::Browser => vec![
                 entry("Reload Page", "Ctrl+R", false, false, false, MenuCommand::SendCtrl(0x52)),
@@ -1828,26 +1925,38 @@ pub fn build_topbar_menu(menu_idx: usize, active_app: &str, active_exe: &str, cf
                 entry("Zoom Out", "Ctrl+-", false, false, false, MenuCommand::SendCtrl(0xBD)),
                 entry("Toggle Full Screen", "F11", false, true, false, MenuCommand::SendF11),
             ],
-            _ => vec![
+            AppCategory::Terminal | AppCategory::Messaging => vec![
                 entry("Zoom In", "Ctrl++", false, false, false, MenuCommand::SendCtrl(0xBB)),
                 entry("Zoom Out", "Ctrl+-", false, false, false, MenuCommand::SendCtrl(0xBD)),
                 entry("Actual Size", "Ctrl+0", false, false, false, MenuCommand::SendCtrl(0x30)),
-                entry("Toggle Full Screen", "F11", false, true, false, MenuCommand::SendF11),
-                entry("Show Aya Notch", "", cfg.notch_enabled, true, false, MenuCommand::ToggleKeyCmd(ToggleKey::Notch)),
-                entry("Show Floating Dock", "", cfg.dock_enabled, false, false, MenuCommand::ToggleKeyCmd(ToggleKey::Dock)),
-                entry("Dark Liquid Glass", "", cfg.dark_mode, false, false, MenuCommand::ToggleKeyCmd(ToggleKey::DarkMode)),
             ],
+            AppCategory::Office | AppCategory::Creative => vec![
+                entry("Zoom In", "Ctrl++", false, false, false, MenuCommand::SendCtrl(0xBB)),
+                entry("Zoom Out", "Ctrl+-", false, false, false, MenuCommand::SendCtrl(0xBD)),
+                entry("Actual Size", "Ctrl+0", false, false, false, MenuCommand::SendCtrl(0x30)),
+            ],
+            AppCategory::Media => vec![
+                entry("Toggle Full Screen", "F11", false, false, false, MenuCommand::SendF11),
+            ],
+            AppCategory::Generic => Vec::new(),
         },
-        // Go — app navigation + Explorer folders!
+        // 3: Go — ONLY for Desktop, IDE, Browser, and Explorer!
         3 => match cat {
+            AppCategory::Desktop => vec![
+                entry("Libraries", "", false, false, false, MenuCommand::GoLibraries),
+                entry("Home", "", false, false, false, MenuCommand::GoHome),
+                entry("Desktop", "", false, false, false, MenuCommand::GoDesktop),
+                entry("Downloads", "", false, false, false, MenuCommand::GoDownloads),
+                entry("Documents", "", false, false, false, MenuCommand::GoDocuments),
+                entry("MacyDrop Transfers", "", false, true, false, MenuCommand::GoMacyDrop),
+                entry("Recycle Bin", "", false, false, false, MenuCommand::GoTrash),
+            ],
             AppCategory::Ide => vec![
                 entry("Go to File...", "Ctrl+P", false, false, false, MenuCommand::SendCtrl(0x50)),
                 entry("Go to Symbol...", "Ctrl+T", false, false, false, MenuCommand::SendCtrl(0x54)),
                 entry("Go to Line...", "Ctrl+G", false, false, false, MenuCommand::SendCtrl(0x47)),
                 entry("Back", "Alt+Left", false, true, false, MenuCommand::SendAlt(0x25)),
                 entry("Forward", "Alt+Right", false, false, false, MenuCommand::SendAlt(0x27)),
-                entry("Libraries Folder", "", false, true, false, MenuCommand::GoLibraries),
-                entry("Downloads Folder", "", false, false, false, MenuCommand::GoDownloads),
             ],
             AppCategory::Browser => vec![
                 entry("Back", "Alt+Left", false, false, false, MenuCommand::SendAlt(0x25)),
@@ -1855,7 +1964,6 @@ pub fn build_topbar_menu(menu_idx: usize, active_app: &str, active_exe: &str, cf
                 entry("History", "Ctrl+H", false, true, false, MenuCommand::SendCtrl(0x48)),
                 entry("Downloads", "Ctrl+J", false, false, false, MenuCommand::SendCtrl(0x4A)),
                 entry("Bookmarks", "Ctrl+Shift+O", false, false, false, MenuCommand::SendCtrlShift(0x4F)),
-                entry("Downloads Folder", "", false, true, false, MenuCommand::GoDownloads),
             ],
             AppCategory::Explorer => vec![
                 entry("Back", "Alt+Left", false, false, false, MenuCommand::SendAlt(0x25)),
@@ -1868,31 +1976,28 @@ pub fn build_topbar_menu(menu_idx: usize, active_app: &str, active_exe: &str, cf
                 entry("Documents", "", false, false, false, MenuCommand::GoDocuments),
                 entry("Recycle Bin", "", false, true, false, MenuCommand::GoTrash),
             ],
+            _ => Vec::new(),
+        },
+        // 4: Window — pure active window controls (NO MacyShell options inside apps!)
+        4 => match cat {
+            AppCategory::Desktop => Vec::new(),
             _ => vec![
-                entry("Libraries", "", false, false, false, MenuCommand::GoLibraries),
-                entry("Home", "", false, false, false, MenuCommand::GoHome),
-                entry("Desktop", "", false, false, false, MenuCommand::GoDesktop),
-                entry("Downloads", "", false, false, false, MenuCommand::GoDownloads),
-                entry("Documents", "", false, false, false, MenuCommand::GoDocuments),
-                entry("MacyDrop Transfers", "", false, true, false, MenuCommand::GoMacyDrop),
-                entry("Recycle Bin", "", false, false, false, MenuCommand::GoTrash),
+                entry("Minimize Window", "", false, false, false, MenuCommand::WinMinimize),
+                entry("Zoom / Maximize", "", false, false, false, MenuCommand::WinMaximize),
+                entry("Close Window", "Alt+F4", false, true, true, MenuCommand::WinClose),
             ],
         },
-        // Window — real window controls
-        4 => vec![
-            entry("Minimize Window", "", false, false, false, MenuCommand::WinMinimize),
-            entry("Zoom / Maximize", "", false, false, false, MenuCommand::WinMaximize),
-            entry("DWM Rounded Corners", "", cfg.rounded_corners_enabled, true, false, MenuCommand::ToggleKeyCmd(ToggleKey::RoundedCorners)),
-            entry("Traffic Lights Overlay", "Alt+Shift+T", cfg.traffic_lights_enabled, false, false, MenuCommand::ToggleKeyCmd(ToggleKey::TrafficLights)),
-        ],
-        // Help — exact Settings tab + restore
-        _ => vec![
-            entry("About & Restore...", "", false, false, false, MenuCommand::OpenSettingsTab(SettingsTab::AboutRestore)),
-            entry("Manage Dock Apps...", "", false, false, false, MenuCommand::OpenSettingsTab(SettingsTab::DesktopDock)),
-            entry("Reload config.json", "", false, true, false, MenuCommand::ReloadConfig),
-            entry("Restore Windows 11", "Ctrl+Alt+M", false, true, true, MenuCommand::RestoreWin11),
-            entry("Quit MacyShell", "", false, false, false, MenuCommand::QuitMacyShell),
-        ],
+        // 5: Help — MacyShell settings/restore ONLY when on Desktop!
+        _ => match cat {
+            AppCategory::Desktop => vec![
+                entry("About & Restore...", "", false, false, false, MenuCommand::OpenSettingsTab(SettingsTab::AboutRestore)),
+                entry("Manage Dock Apps...", "", false, false, false, MenuCommand::OpenSettingsTab(SettingsTab::DesktopDock)),
+                entry("Reload config.json", "", false, true, false, MenuCommand::ReloadConfig),
+                entry("Restore Windows 11", "Ctrl+Alt+M", false, true, true, MenuCommand::RestoreWin11),
+                entry("Quit MacyShell", "", false, false, false, MenuCommand::QuitMacyShell),
+            ],
+            _ => Vec::new(),
+        },
     }
 }
 

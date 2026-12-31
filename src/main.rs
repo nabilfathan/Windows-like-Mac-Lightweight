@@ -73,8 +73,8 @@ use topbar::{
 };
 use topbar_popovers::{
     activate_tray_app, execute_power_lock, execute_power_restart, execute_power_shutdown,
-    execute_power_sign_out, execute_power_sleep, quit_tray_app, render_tray_tooltip, PopoverHit,
-    TopPopoverKind, TopPopoverState,
+    execute_power_sign_out, execute_power_sleep, quit_tray_app, render_tray_tooltip,
+    switch_input_language, PopoverHit, TopPopoverKind, TopPopoverState,
 };
 use tray::{
     add_tray_icon, remove_tray_icon, shell_open, show_windows_tray_fallback_menu, ID_TRAY_CONTROL,
@@ -99,8 +99,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsIconic, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetCursor,
     SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, HTCLIENT,
     HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, MSG, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WA_ACTIVE,
-    WA_CLICKACTIVE, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    SW_SHOWNOACTIVATE, WA_ACTIVE, WA_CLICKACTIVE, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND,
+    WM_DESTROY, WM_DISPLAYCHANGE,
     WM_DPICHANGED, WM_DROPFILES, WM_ENDSESSION, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
@@ -108,8 +109,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows_style::{
     apply_rounded_corners_to_all, friendly_app_name, get_foreground, handle_traffic_click,
-    hit_test_traffic_dot, is_excluded_for_traffic, is_fullscreen_active, is_valid_foreground,
-    render_traffic_lights, TRAFFIC_H, TRAFFIC_W,
+    hit_test_traffic_dot, is_desktop_or_shell_hwnd, is_excluded_for_traffic, is_fullscreen_active,
+    is_valid_foreground, render_traffic_lights, TRAFFIC_H, TRAFFIC_W,
 };
 
 const TIMER_SLOW: usize = 1;
@@ -278,6 +279,8 @@ struct AppState {
     input_lang: [u8; 2],
     tray_expanded: bool,
     fullscreen_hidden: bool,
+    fs_hide_spring: Spring,
+    fs_windows_hidden: bool,
     wallpaper_backdrop: Option<BackdropBuffer>,
     wallpaper_dock_backdrop: Option<BackdropBuffer>,
     wallpaper_raw: Option<RawWallpaper>,
@@ -454,8 +457,6 @@ impl AppState {
         self.fullscreen_hidden = true;
         self.notch_hovered = false;
         self.notch_pinned = false;
-        self.notch_spring.pos = 0.0;
-        self.notch_spring.vel = 0.0;
         self.notch_spring.target = 0.0;
         self.hide_tray_tooltip();
         self.close_popover();
@@ -465,34 +466,19 @@ impl AppState {
         self.settings_was_open_before_fs =
             matches!(self.glass.kind, GlassOverlayKind::SettingsPanel { .. });
         if matches!(self.glass.kind, GlassOverlayKind::PopupMenu { .. }) {
-            self.glass.hide();
+            self.close_popup_menu();
+        } else if self.settings_was_open_before_fs {
+            self.menu_win_visible = false;
+            unsafe {
+                let _ = ShowWindow(self.menu_hwnd, SW_HIDE);
+            }
         }
-        self.menu_win_visible = false;
-        self.menu_cached = None;
-        self.popover_win_visible = false;
-        self.popover_cached = None;
-        self.sync_eq_timer(false);
-        if let Some(bar) = &mut self.top_bar {
-            bar.unregister();
-        }
-        if let Some(bar) = &mut self.bottom_bar {
-            bar.unregister();
-        }
-        self.cc_win_visible = false;
-        self.cc_cached = None;
-        self.cc_dirty = false;
         unsafe {
-            let _ = ShowWindow(self.top_hwnd, SW_HIDE);
-            let _ = ShowWindow(self.notch_hwnd, SW_HIDE);
-            let _ = ShowWindow(self.dock_hwnd, SW_HIDE);
             let _ = ShowWindow(self.traffic_hwnd, SW_HIDE);
-            let _ = ShowWindow(self.ctrl_hwnd, SW_HIDE);
-            let _ = ShowWindow(self.popover_hwnd, SW_HIDE);
-            let _ = ShowWindow(self.menu_hwnd, SW_HIDE);
-            let _ = ShowWindow(self.tray_tip_hwnd, SW_HIDE);
-            let _ = ShowWindow(self.spot_hwnd, SW_HIDE);
-            let _ = ShowWindow(self.kb_hwnd, SW_HIDE);
         }
+        // Smoothly glide Top Bar & Notch UP and Dock DOWN off-screen (keep AppBars intact to avoid desktop jump!)
+        self.fs_hide_spring.target = 1.0;
+        self.ensure_anim();
     }
 
     fn exit_fullscreen_restore(&mut self) {
@@ -502,23 +488,95 @@ impl AppState {
         self.fullscreen_hidden = false;
         self.notch_hovered = false;
         self.notch_pinned = false;
-        self.notch_spring.pos = 0.0;
-        self.notch_spring.vel = 0.0;
         self.notch_spring.target = 0.0;
         self.dock_reveal = !self.cfg.dock_auto_hide;
-        self.dock_hide_spring.pos = if self.cfg.dock_auto_hide { 1.0 } else { 0.0 };
-        self.dock_hide_spring.vel = 0.0;
-        self.sync_all();
-        if self.settings_was_open_before_fs
-            && matches!(self.glass.kind, GlassOverlayKind::SettingsPanel { .. })
-        {
-            self.settings_was_open_before_fs = false;
-            self.show_glass_overlay();
+
+        let sw = screen_width();
+        let sh = screen_height();
+        let bar_h = self.top_bar_h();
+        let fs_t = self.fs_hide_spring.pos.clamp(0.0, 1.0);
+
+        if self.fs_windows_hidden {
+            self.fs_windows_hidden = false;
+            // Re-show windows at their current off-screen positions (SW_SHOWNOACTIVATE so pressing Win
+            // inside a fullscreen app NEVER steals focus from the Start Menu!) then glide smoothly in.
+            if self.cfg.topbar_enabled {
+                self.redraw_topbar();
+                let top_y = -(fs_t * (bar_h as f32 + 6.0)).round() as i32;
+                unsafe {
+                    let _ = SetWindowPos(
+                        self.top_hwnd,
+                        HWND_TOPMOST,
+                        0,
+                        top_y,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                    let _ = ShowWindow(self.top_hwnd, SW_SHOWNOACTIVATE);
+                }
+            }
+            if self.cfg.notch_enabled {
+                self.redraw_notch();
+                let notch_y = -(fs_t * 48.0).round() as i32;
+                unsafe {
+                    let _ = SetWindowPos(
+                        self.notch_hwnd,
+                        HWND_TOPMOST,
+                        (sw - NOTCH_FIXED_WIN_W) / 2,
+                        notch_y,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                    let _ = ShowWindow(self.notch_hwnd, SW_SHOWNOACTIVATE);
+                }
+            }
+            if self.cfg.dock_enabled {
+                let eff_hide = self.dock_hide_spring.pos.max(fs_t);
+                let hide_y = (eff_hide * self.dock_max_hide()).round() as i32;
+                let scales = self.dock_scales_vec();
+                if let (Some(ref eng), Some(ref mut gwin)) = (&self.gpu_engine, &mut self.gpu_dock) {
+                    let (c, wx, wy, cards) = render_dock_canvas(
+                        sw,
+                        sh,
+                        &self.dock_items,
+                        -1,
+                        &scales,
+                        &self.cfg,
+                        hide_y,
+                        None,
+                    );
+                    gwin.present_canvas(eng, &c, wx, wy, &cards, (1.0 - fs_t * 0.92).clamp(0.0, 1.0), 0.0);
+                } else {
+                    render_dock(
+                        self.dock_hwnd,
+                        sw,
+                        sh,
+                        &self.dock_items,
+                        -1,
+                        &scales,
+                        &self.cfg,
+                        hide_y,
+                        self.wallpaper_dock_backdrop.as_ref(),
+                    );
+                }
+                unsafe {
+                    let _ = ShowWindow(self.dock_hwnd, SW_SHOWNOACTIVATE);
+                    let _ = SetWindowPos(
+                        self.dock_hwnd,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+            }
         }
-        self.raise_notch_topmost();
-        unsafe {
-            let _ = SetTimer(self.top_hwnd, TIMER_REREG, 350, None);
-        }
+        self.fs_hide_spring.target = 0.0;
+        self.ensure_anim();
     }
 
     fn sync_eq_timer(&mut self, playing: bool) {
@@ -757,7 +815,7 @@ impl AppState {
     }
 
     fn redraw_topbar(&self) {
-        if !self.cfg.topbar_enabled || self.fullscreen_hidden {
+        if !self.cfg.topbar_enabled || self.fullscreen_hidden || self.fs_windows_hidden {
             return;
         }
         let tb_live = self.topbar_live();
@@ -767,6 +825,7 @@ impl AppState {
             screen_width(),
             self.top_bar_h(),
             &self.active_app,
+            &self.active_exe,
             &self.cfg,
             self.cc.visible,
             self.topbar_hover,
@@ -883,6 +942,9 @@ impl AppState {
         y: i32,
         entries: Vec<glass_menu::GlassMenuEntry>,
     ) {
+        if entries.is_empty() {
+            return;
+        }
         if self.glass.is_visible() && self.topbar_active == act {
             self.close_popup_menu();
             return;
@@ -1546,7 +1608,7 @@ impl AppState {
             }
         }
 
-        // 5. Dock auto-hide spring (pure GPU HWND move — ZERO pixel rerender = 120 FPS silky!)
+        // 5. Dock auto-hide + Fullscreen hide/show springs (120 FPS pure GPU slide!)
         self.dock_hide_spring.target = if self.cfg.dock_auto_hide && !self.dock_reveal {
             1.0
         } else {
@@ -1556,6 +1618,12 @@ impl AppState {
         if dock_hide_moved {
             any_moving = true;
         }
+
+        let fs_moving = self.fs_hide_spring.step(dt);
+        if fs_moving {
+            any_moving = true;
+        }
+        let fs_t = self.fs_hide_spring.pos.clamp(0.0, 1.0);
 
         let sw = screen_width();
         let sh = screen_height();
@@ -1610,20 +1678,79 @@ impl AppState {
             }
         }
 
-        if notch_moving || mf_moving {
+        if (notch_moving || mf_moving) && !self.fullscreen_hidden && !self.fs_windows_hidden && fs_t < 0.02 {
             self.redraw_notch();
         }
 
-        if self.cfg.dock_enabled {
+        // Smooth Fullscreen Hide/Show glide: Top Bar & Notch glide UP, Dock glides DOWN!
+        if fs_moving {
+            if self.fullscreen_hidden && fs_t >= 0.985 {
+                if !self.fs_windows_hidden {
+                    self.fs_windows_hidden = true;
+                    self.sync_eq_timer(false);
+                    unsafe {
+                        let _ = ShowWindow(self.top_hwnd, SW_HIDE);
+                        let _ = ShowWindow(self.notch_hwnd, SW_HIDE);
+                        let _ = ShowWindow(self.dock_hwnd, SW_HIDE);
+                        let _ = ShowWindow(self.traffic_hwnd, SW_HIDE);
+                    }
+                }
+            } else if !self.fs_windows_hidden {
+                if self.cfg.topbar_enabled {
+                    let top_y = -(fs_t * (bar_h as f32 + 6.0)).round() as i32;
+                    unsafe {
+                        let _ = SetWindowPos(
+                            self.top_hwnd,
+                            HWND_TOPMOST,
+                            0,
+                            top_y,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                    }
+                }
+                if self.cfg.notch_enabled {
+                    let notch_y = -(fs_t * 48.0).round() as i32;
+                    unsafe {
+                        let _ = SetWindowPos(
+                            self.notch_hwnd,
+                            HWND_TOPMOST,
+                            (sw - NOTCH_FIXED_WIN_W) / 2,
+                            notch_y,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                    }
+                }
+                if !self.fullscreen_hidden && fs_t <= 0.01 {
+                    if let Some(ref mut gwin) = self.gpu_dock {
+                        gwin.set_opacity(1.0);
+                    }
+                    self.raise_notch_topmost();
+                    if self.settings_was_open_before_fs
+                        && matches!(self.glass.kind, GlassOverlayKind::SettingsPanel { .. })
+                    {
+                        self.settings_was_open_before_fs = false;
+                        self.show_glass_overlay();
+                    }
+                }
+            }
+        }
+
+        if self.cfg.dock_enabled && !self.fs_windows_hidden {
             let max_hide = self.dock_max_hide();
-            let hide_y = (self.dock_hide_spring.pos * max_hide).round() as i32;
-            if dock_dirty {
+            let eff_hide = self.dock_hide_spring.pos.max(fs_t);
+            let hide_y = (eff_hide * max_hide).round() as i32;
+            if dock_dirty && !self.fullscreen_hidden && fs_t < 0.02 {
                 self.redraw_dock_now();
-            } else if dock_hide_moved {
+            } else if dock_hide_moved || fs_moving {
                 // Fast ~0.01ms GPU window slide — zero texture upload, live real-time GPU blur!
                 if let Some(ref mut gwin) = self.gpu_dock {
                     let (wx, wy) = dock_window_pos(sw, sh, &self.dock_items, &self.cfg, hide_y);
                     gwin.move_window_only(wx, wy);
+                    gwin.set_opacity((1.0 - fs_t * 0.92).clamp(0.0, 1.0));
                 } else {
                     position_dock_window(self.dock_hwnd, sw, sh, &self.dock_items, &self.cfg, hide_y);
                 }
@@ -2524,6 +2651,25 @@ unsafe extern "system" fn wnd_proc(
                             st.close_popover();
                             st.restore_all_default();
                         }
+                        PopoverHit::InputLangSelect(idx) => {
+                            if let Some(hkl) = st.popover.input_lang_hkl_at(idx) {
+                                let target = st.last_fg;
+                                st.close_popover();
+                                st.input_lang = switch_input_language(target, hkl);
+                                st.redraw_topbar();
+                                if st.kb.visible {
+                                    st.redraw_keyboard();
+                                }
+                            }
+                        }
+                        PopoverHit::InputLangKeyboard => {
+                            st.close_popover();
+                            st.toggle_keyboard();
+                        }
+                        PopoverHit::InputLangSettings => {
+                            st.close_popover();
+                            shell_open("ms-settings:regionlanguage", None);
+                        }
                         PopoverHit::None => {}
                     }
                 } else if hwnd.0 == st.spot_hwnd.0 && st.spot.visible {
@@ -2570,6 +2716,7 @@ unsafe extern "system" fn wnd_proc(
                         lx,
                         screen_width(),
                         &st.active_app,
+                        &st.active_exe,
                         playing,
                         st.tray_expanded,
                         tray_cnt,
@@ -2580,7 +2727,7 @@ unsafe extern "system" fn wnd_proc(
                             st.open_or_toggle_topbar_menu(act, 8, bh + 4, entries);
                         }
                         TopBarAction::OpenAppMenu(x) => {
-                            let entries = build_app_menu(&st.active_app);
+                            let entries = build_app_menu(&st.active_app, &st.active_exe);
                             st.open_or_toggle_topbar_menu(act, x, bh + 4, entries);
                         }
                         TopBarAction::OpenFileMenu(x) => {
@@ -2654,8 +2801,9 @@ unsafe extern "system" fn wnd_proc(
                             st.popover.set_notifs(&st.notifs);
                             st.open_or_toggle_popover(TopPopoverKind::Notifications);
                         }
-                        TopBarAction::OpenInputLang => {
-                            st.toggle_keyboard();
+                        TopBarAction::OpenInputLang(cx) => {
+                            st.popover.refresh_input_langs_sync(st.last_fg, st.kb.visible);
+                            st.open_or_toggle_popover(TopPopoverKind::InputLang { anchor_x: cx });
                         }
                         TopBarAction::OpenSearch => {
                             st.toggle_spotlight();
@@ -2997,6 +3145,7 @@ unsafe extern "system" fn wnd_proc(
                             lx,
                             screen_width(),
                             &st.active_app,
+                            &st.active_exe,
                             playing,
                             st.tray_expanded,
                             apps.len(),
@@ -3113,6 +3262,7 @@ unsafe extern "system" fn wnd_proc(
                         lx,
                         screen_width(),
                         &st.active_app,
+                        &st.active_exe,
                         playing,
                         st.tray_expanded,
                         tray_cnt,
@@ -3356,24 +3506,49 @@ unsafe extern "system" fn wnd_proc(
                         enforce_taskbar_hidden();
                     }
                     let fg = get_foreground();
+                    let mut topbar_needs_redraw = false;
                     if is_valid_foreground(fg, &own) {
                         st.last_fg = fg;
                         let name = friendly_app_name(fg);
-                        let new_lang = read_input_lang(fg);
-                        let lang_changed = new_lang != st.input_lang;
-                        st.input_lang = new_lang;
-                        if name != st.active_app || lang_changed {
-                            if name != st.active_app {
-                                st.active_app = name;
-                                st.active_exe = get_hwnd_exe_full(fg)
-                                    .and_then(|p| p.rsplit('\\').next().map(|s| s.to_lowercase()))
-                                    .unwrap_or_default();
-                            }
-                            st.redraw_topbar();
-                            if lang_changed && st.kb.visible {
-                                st.redraw_keyboard();
+                        let exe = get_hwnd_exe_full(fg)
+                            .and_then(|p| p.rsplit('\\').next().map(|s| s.to_lowercase()))
+                            .unwrap_or_default();
+                        if name != st.active_app || exe != st.active_exe {
+                            st.active_app = name;
+                            st.active_exe = exe;
+                            topbar_needs_redraw = true;
+                        }
+                    } else {
+                        let fg_is_own = !fg.0.is_null() && own.iter().any(|h| h.0 == fg.0);
+                        let last_still_valid = is_valid_foreground(st.last_fg, &own);
+                        // Switch cleanly to "Desktop" when user focuses Desktop/Shell OR when last app was closed/minimized!
+                        if (!fg_is_own && is_desktop_or_shell_hwnd(fg)) || !last_still_valid {
+                            if !st.last_fg.0.is_null()
+                                || st.active_app != "Desktop"
+                                || !st.active_exe.is_empty()
+                            {
+                                st.last_fg = HWND::default();
+                                st.active_app = "Desktop".to_string();
+                                st.active_exe.clear();
+                                topbar_needs_redraw = true;
                             }
                         }
+                    }
+                    // Always sync active keyboard layout every 150ms (works on apps AND Desktop AND Win+Space!)
+                    let new_lang = read_input_lang(st.last_fg);
+                    if new_lang != st.input_lang {
+                        st.input_lang = new_lang;
+                        topbar_needs_redraw = true;
+                        if st.kb.visible {
+                            st.redraw_keyboard();
+                        }
+                        if matches!(st.popover.kind, TopPopoverKind::InputLang { .. }) {
+                            st.popover.refresh_input_langs_sync(st.last_fg, st.kb.visible);
+                            st.redraw_popover();
+                        }
+                    }
+                    if topbar_needs_redraw {
+                        st.redraw_topbar();
                     }
                     if st.kb.visible && st.kb.clear_press_if_expired() {
                         st.redraw_keyboard();
@@ -3877,6 +4052,8 @@ fn main() {
             input_lang: read_input_lang(HWND::default()),
             tray_expanded: false,
             fullscreen_hidden: false,
+            fs_hide_spring: Spring::new(0.0, 18.0, 0.90),
+            fs_windows_hidden: false,
             wallpaper_backdrop,
             wallpaper_dock_backdrop,
             wallpaper_raw,
@@ -3904,7 +4081,7 @@ fn main() {
             last_pop_sig: String::new(),
             cleaned_up: false,
             last_fg: HWND::default(),
-            active_app: "Libraries".to_string(),
+            active_app: "Desktop".to_string(),
             active_exe: String::new(),
             anim_running: false,
             last_anim: Instant::now(),

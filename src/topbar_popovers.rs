@@ -27,6 +27,7 @@ pub enum TopPopoverKind {
     Bluetooth { anchor_x: i32 },
     Sound { anchor_x: i32 },
     Battery { anchor_x: i32 },
+    InputLang { anchor_x: i32 },
     TrayGrid { anchor_x: i32 },
     PowerMenu { anchor_x: i32 },
     Notifications,
@@ -70,6 +71,9 @@ pub enum PopoverHit {
     PowerShutdown,
     PowerSignOut,
     PowerRestoreWin,
+    InputLangSelect(usize),
+    InputLangKeyboard,
+    InputLangSettings,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -139,10 +143,20 @@ pub struct NotifRow {
     pub text: String,
 }
 
+#[derive(Clone)]
+pub struct InputLangItem {
+    pub hkl: isize,
+    pub code: String,
+    pub name: String,
+    pub active: bool,
+}
+
 #[derive(Clone, Default)]
 pub struct PopoverData {
     pub wifi_networks: Vec<WifiNetwork>,
     pub wifi_loaded: bool,
+    pub input_langs: Vec<InputLangItem>,
+    pub kb_visible: bool,
     pub bt_devices: Vec<BtDevice>,
     pub bt_loaded: bool,
     pub audio_outputs: Vec<AudioEndpoint>,
@@ -252,10 +266,26 @@ impl TopPopoverState {
                 }
             }
             TopPopoverKind::Battery { .. }
+            | TopPopoverKind::InputLang { .. }
             | TopPopoverKind::PowerMenu { .. }
             | TopPopoverKind::Notifications
             | TopPopoverKind::None => {}
         }
+    }
+
+    pub fn refresh_input_langs_sync(&self, target_fg: HWND, kb_visible: bool) {
+        let langs = query_input_languages(target_fg);
+        if let Ok(mut d) = self.data.lock() {
+            d.input_langs = langs;
+            d.kb_visible = kb_visible;
+        }
+    }
+
+    pub fn input_lang_hkl_at(&self, idx: usize) -> Option<isize> {
+        self.data
+            .lock()
+            .ok()
+            .and_then(|d| d.input_langs.get(idx).map(|l| l.hkl))
     }
 
     pub fn set_notifs(&self, feed: &crate::notch::NotifFeed) {
@@ -362,6 +392,14 @@ impl TopPopoverState {
         let (ax, w, h) = match self.kind {
             TopPopoverKind::None => return None,
             TopPopoverKind::Battery { anchor_x } => (anchor_x, 256, 152),
+            TopPopoverKind::InputLang { anchor_x } => {
+                let rows = self
+                    .data
+                    .lock()
+                    .map(|d| d.input_langs.len().clamp(1, 8))
+                    .unwrap_or(1) as i32;
+                (anchor_x, 256, 126 + rows * 34)
+            }
             TopPopoverKind::TrayGrid { anchor_x } => {
                 let cnt = self
                     .data
@@ -441,6 +479,24 @@ impl TopPopoverState {
                 } else {
                     PopoverHit::None
                 }
+            }
+            TopPopoverKind::InputLang { .. } => {
+                if ly >= h - 40 {
+                    return PopoverHit::InputLangSettings;
+                }
+                if ly >= h - 74 && ly < h - 42 {
+                    return PopoverHit::InputLangKeyboard;
+                }
+                let rows = self
+                    .data
+                    .lock()
+                    .map(|d| d.input_langs.len().min(8))
+                    .unwrap_or(0);
+                if rows > 0 && ly >= 46 && ly < 46 + (rows as i32) * 34 {
+                    let idx = ((ly - 46) / 34) as usize;
+                    return PopoverHit::InputLangSelect(idx);
+                }
+                PopoverHit::None
             }
             TopPopoverKind::TrayGrid { .. } => {
                 if ly >= h - 40 {
@@ -747,6 +803,68 @@ impl TopPopoverState {
                     draw_hover_row(&mut c, footer_line_y + 5, 30);
                 }
                 draw_lbl(&mut c, "Battery Settings...", 16, footer_line_y + 10, w - 32, 20, 12, 1, fg);
+            }
+            TopPopoverKind::InputLang { .. } => {
+                draw_lbl(&mut c, "Input Sources", 16, 13, w - 32, 22, 13, 3, fg);
+                c.fill_rect(14, 40, w - 28, 1, theme.divider);
+
+                if data.input_langs.is_empty() {
+                    draw_lbl(&mut c, "English (US)", 16, 54, w - 32, 22, 12, 1, fg);
+                } else {
+                    for (i, lang) in data.input_langs.iter().take(8).enumerate() {
+                        let ry = 46 + (i as i32) * 34;
+                        if self.hovered == PopoverHit::InputLangSelect(i) {
+                            draw_hover_row(&mut c, ry, 30);
+                        }
+                        let badge_bg = if lang.active {
+                            theme.accent
+                        } else if cfg.dark_mode {
+                            Rgba::new(255, 255, 255, 28)
+                        } else {
+                            Rgba::new(0, 0, 0, 18)
+                        };
+                        c.fill_rounded_rect(16.0, (ry + 5) as f32, 28.0, 20.0, 6.0, badge_bg);
+                        let badge_fg = if lang.active {
+                            Rgba::rgb(255, 255, 255)
+                        } else {
+                            fg
+                        };
+                        c.draw_text(&lang.code, 16, ry + 5, 28, 20, 10, 3, 1, badge_fg);
+                        let lbl = truncate_str(&lang.name, 22);
+                        draw_lbl(
+                            &mut c,
+                            &lbl,
+                            52,
+                            ry + 5,
+                            w - 78,
+                            20,
+                            12,
+                            if lang.active { 2 } else { 1 },
+                            fg,
+                        );
+                        if lang.active {
+                            c.fill_circle((w - 20) as f32, (ry + 15) as f32, 3.2, theme.accent);
+                        }
+                    }
+                }
+
+                let kb_row_y = footer_line_y - 34;
+                c.fill_rect(14, kb_row_y - 4, w - 28, 1, theme.divider);
+                if self.hovered == PopoverHit::InputLangKeyboard {
+                    draw_hover_row(&mut c, kb_row_y, 30);
+                }
+                let kb_lbl = if data.kb_visible {
+                    "Hide On-Screen Keyboard"
+                } else {
+                    "Show On-Screen Keyboard"
+                };
+                draw_lbl(&mut c, kb_lbl, 16, kb_row_y + 5, w - 32, 20, 12, 1, fg);
+
+                c.fill_rect(14, footer_line_y, w - 28, 1, theme.divider);
+                if self.hovered == PopoverHit::InputLangSettings {
+                    draw_hover_row(&mut c, footer_line_y + 5, 30);
+                }
+                draw_lbl(&mut c, "Keyboard & Language Settings...", 16, footer_line_y + 10, w - 32, 20, 12, 1, fg);
             }
             TopPopoverKind::Notifications => {
                 let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
@@ -1687,4 +1805,141 @@ pub fn render_tray_tooltip(
     );
     c.draw_text_shadow(label, 0, 0, w, h, 11, 2, 1, theme.text_primary);
     c.present(hwnd, wx, wy);
+}
+
+/// Enumerate all installed Windows keyboard layouts (`GetKeyboardLayoutList`) and mark the active one.
+pub fn query_input_languages(target_fg: HWND) -> Vec<InputLangItem> {
+    const LOCALE_SENGLISHLANGUAGENAME: u32 = 0x1001;
+    const LOCALE_SENGLISHCOUNTRYNAME: u32 = 0x1002;
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetKeyboardLayoutList(nbuff: i32, lplist: *mut isize) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLocaleInfoW(locale: u32, lctype: u32, lp_lc_data: *mut u16, cch_data: i32) -> i32;
+    }
+
+    let active_hkl = crate::topbar::active_input_hkl(target_fg);
+    let mut out = Vec::new();
+    unsafe {
+        let count = GetKeyboardLayoutList(0, std::ptr::null_mut());
+        if count <= 0 {
+            return out;
+        }
+        let mut hkls = vec![0isize; count as usize];
+        let got = GetKeyboardLayoutList(count, hkls.as_mut_ptr());
+        for &hkl in hkls.iter().take(got.max(0) as usize) {
+            let lang_id = (hkl as usize & 0xFFFF) as u32;
+            let code_bytes = crate::topbar::hkl_lang_code(hkl);
+            let code = std::str::from_utf8(&code_bytes).unwrap_or("EN").to_string();
+
+            let mut lang_buf = [0u16; 64];
+            let l_len = GetLocaleInfoW(
+                lang_id,
+                LOCALE_SENGLISHLANGUAGENAME,
+                lang_buf.as_mut_ptr(),
+                lang_buf.len() as i32,
+            );
+            let lang_name = if l_len > 1 {
+                String::from_utf16_lossy(&lang_buf[..(l_len - 1) as usize])
+            } else {
+                code.clone()
+            };
+
+            let mut ctry_buf = [0u16; 64];
+            let c_len = GetLocaleInfoW(
+                lang_id,
+                LOCALE_SENGLISHCOUNTRYNAME,
+                ctry_buf.as_mut_ptr(),
+                ctry_buf.len() as i32,
+            );
+            let country = if c_len > 1 {
+                String::from_utf16_lossy(&ctry_buf[..(c_len - 1) as usize])
+            } else {
+                String::new()
+            };
+
+            let display = if !country.is_empty() && !lang_name.eq_ignore_ascii_case(&country) {
+                let short_ctry = match country.as_str() {
+                    "United States" => "US",
+                    "United Kingdom" => "UK",
+                    other => other,
+                };
+                format!("{} ({})", lang_name, short_ctry)
+            } else {
+                lang_name
+            };
+
+            let is_active = hkl == active_hkl
+                || ((hkl as usize & 0xFFFF) == (active_hkl as usize & 0xFFFF) && out.iter().all(|x: &InputLangItem| !x.active));
+            out.push(InputLangItem {
+                hkl,
+                code,
+                name: display,
+                active: is_active,
+            });
+        }
+    }
+    // Deduplicate exact identical HKL values if any
+    out.dedup_by_key(|x| x.hkl);
+    // Ensure at most one exact active match
+    if let Some(exact_idx) = out.iter().position(|x| x.hkl == active_hkl) {
+        for (i, it) in out.iter_mut().enumerate() {
+            it.active = i == exact_idx;
+        }
+    }
+    out
+}
+
+/// Actually switch the active Windows keyboard layout on the target foreground app + child focus control!
+pub fn switch_input_language(target_fg: HWND, hkl_raw: isize) -> [u8; 2] {
+    use windows::Win32::Foundation::WPARAM;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetGUIThreadInfo, GetShellWindow, PostMessageW, GUITHREADINFO,
+    };
+    const WM_INPUTLANGCHANGEREQUEST: u32 = 0x0050;
+    const KLF_ACTIVATE: u32 = 0x0000_0001;
+    const KLF_SETFORPROCESS: u32 = 0x0000_0100;
+    #[link(name = "user32")]
+    extern "system" {
+        fn ActivateKeyboardLayout(hkl: isize, flags: u32) -> isize;
+    }
+
+    unsafe {
+        let _ = ActivateKeyboardLayout(hkl_raw, KLF_ACTIVATE | KLF_SETFORPROCESS);
+        let target = if !target_fg.0.is_null() {
+            target_fg
+        } else {
+            let fg = GetForegroundWindow();
+            if !fg.0.is_null() {
+                fg
+            } else {
+                GetShellWindow()
+            }
+        };
+        if !target.0.is_null() {
+            let _ = SetForegroundWindow(target);
+            let _ = PostMessageW(target, WM_INPUTLANGCHANGEREQUEST, WPARAM(0), LPARAM(hkl_raw));
+            let tid = GetWindowThreadProcessId(target, None);
+            if tid != 0 {
+                let mut gti = GUITHREADINFO {
+                    cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetGUIThreadInfo(tid, &mut gti).is_ok()
+                    && !gti.hwndFocus.0.is_null()
+                    && gti.hwndFocus.0 != target.0
+                {
+                    let _ = PostMessageW(
+                        gti.hwndFocus,
+                        WM_INPUTLANGCHANGEREQUEST,
+                        WPARAM(0),
+                        LPARAM(hkl_raw),
+                    );
+                }
+            }
+        }
+    }
+    crate::topbar::hkl_lang_code(hkl_raw)
 }

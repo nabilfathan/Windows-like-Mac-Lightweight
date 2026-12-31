@@ -32,7 +32,7 @@ pub enum TopBarAction {
     OpenSound(i32),
     ToggleMediaPlay,
     OpenPower(i32),
-    OpenInputLang,
+    OpenInputLang(i32),
     OpenSearch,
     OpenControls,
     OpenPowerMenu(i32),
@@ -70,26 +70,59 @@ impl Default for TopBarLive {
     }
 }
 
-/// Instant 0ms Win32 read of active foreground thread's keyboard layout language (`EN`, `ID`, etc.).
-pub fn read_input_lang(target_fg: HWND) -> [u8; 2] {
+/// Reads the TRUE active keyboard layout `HKL` using `GetGUIThreadInfo(0)` (catches UWP, Chromium,
+/// Electron, child focus controls, and Desktop!) with fallback to `target_fg` / foreground window.
+pub fn active_input_hkl(target_fg: HWND) -> isize {
     use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
-    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, GUITHREADINFO,
+    };
+    unsafe {
+        let mut gti = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(0, &mut gti).is_ok() {
+            let focus_hw = if !gti.hwndFocus.0.is_null() {
+                gti.hwndFocus
+            } else {
+                gti.hwndActive
+            };
+            if !focus_hw.0.is_null() {
+                let tid = GetWindowThreadProcessId(focus_hw, None);
+                if tid != 0 {
+                    let hkl = GetKeyboardLayout(tid);
+                    if !hkl.0.is_null() {
+                        return hkl.0 as isize;
+                    }
+                }
+            }
+        }
+        let fg = if !target_fg.0.is_null() {
+            target_fg
+        } else {
+            GetForegroundWindow()
+        };
+        let tid = if fg.0.is_null() {
+            0
+        } else {
+            GetWindowThreadProcessId(fg, None)
+        };
+        GetKeyboardLayout(tid).0 as isize
+    }
+}
+
+pub fn hkl_lang_code(hkl: isize) -> [u8; 2] {
     const LOCALE_SISO639LANGNAME: u32 = 0x0059;
     #[link(name = "kernel32")]
     extern "system" {
         fn GetLocaleInfoW(locale: u32, lctype: u32, lp_lc_data: *mut u16, cch_data: i32) -> i32;
     }
+    let lang_id = (hkl as usize & 0xFFFF) as u32;
+    if lang_id == 0 {
+        return *b"EN";
+    }
     unsafe {
-        let tid = if target_fg.0.is_null() {
-            0
-        } else {
-            GetWindowThreadProcessId(target_fg, None)
-        };
-        let hkl = GetKeyboardLayout(tid);
-        let lang_id = (hkl.0 as usize & 0xFFFF) as u32;
-        if lang_id == 0 {
-            return *b"EN";
-        }
         let mut buf = [0u16; 8];
         let len = GetLocaleInfoW(lang_id, LOCALE_SISO639LANGNAME, buf.as_mut_ptr(), buf.len() as i32);
         if len >= 2 {
@@ -101,6 +134,11 @@ pub fn read_input_lang(target_fg: HWND) -> [u8; 2] {
         }
         *b"EN"
     }
+}
+
+/// Instant 0ms Win32 read of active foreground thread's keyboard layout language (`EN`, `ID`, etc.).
+pub fn read_input_lang(target_fg: HWND) -> [u8; 2] {
+    hkl_lang_code(active_input_hkl(target_fg))
 }
 
 pub struct SysStats {
@@ -187,7 +225,9 @@ const MENU_ITEMS: [(&str, i32); 6] = [
 ];
 
 pub fn normalize_top_app_label(active_app: &str) -> &str {
-    if active_app.is_empty() || active_app == "Desktop" || active_app == "File Explorer" {
+    if active_app.is_empty() {
+        "Desktop"
+    } else if active_app == "File Explorer" {
         "Libraries"
     } else {
         active_app
@@ -226,7 +266,7 @@ fn right_slots(
     push(24, TopBarAction::OpenPowerMenu);
     push(26, |_| TopBarAction::OpenControls);
     push(24, |_| TopBarAction::OpenSearch);
-    push(26, |_| TopBarAction::OpenInputLang);
+    push(26, TopBarAction::OpenInputLang);
     push(58, TopBarAction::OpenPower);
     if media_playing {
         push(24, |_| TopBarAction::ToggleMediaPlay);
@@ -290,6 +330,7 @@ pub fn render_topbar(
     screen_w: i32,
     bar_h: i32,
     active_app: &str,
+    active_exe: &str,
     cfg: &Config,
     cc_open: bool,
     hovered: TopBarAction,
@@ -346,9 +387,11 @@ pub fn render_topbar(
         c.draw_text(app_label, app_x, 0, app_w, bar_h, 13, 2, 1, fg);
     }
 
-    // --- Left: Menu Items ---
+    // --- Left: Context-Aware Menu Items (ONLY menus with real working actions!) ---
     let mut mx = app_x + app_w + 2;
-    for (i, (label, w)) in MENU_ITEMS.iter().enumerate() {
+    let visible_menus = crate::glass_menu::visible_topbar_menu_indices(active_app, active_exe);
+    for &i in visible_menus {
+        let (label, w) = MENU_ITEMS[i];
         let act = match i {
             0 => TopBarAction::OpenFileMenu(mx),
             1 => TopBarAction::OpenEditMenu(mx),
@@ -360,7 +403,7 @@ pub fn render_topbar(
         draw_bar_hover(
             &mut c,
             mx,
-            *w,
+            w,
             bar_h,
             action_matches_same_kind(hovered, act),
             action_matches_same_kind(active_menu, act),
@@ -368,11 +411,11 @@ pub fn render_topbar(
             false,
         );
         if cfg.dark_mode {
-            c.draw_text_shadow(label, mx, 0, *w, bar_h, 13, 1, 1, fg);
+            c.draw_text_shadow(label, mx, 0, w, bar_h, 13, 1, 1, fg);
         } else {
-            c.draw_text(label, mx, 0, *w, bar_h, 13, 1, 1, fg);
+            c.draw_text(label, mx, 0, w, bar_h, 13, 1, 1, fg);
         }
-        mx += *w + 2;
+        mx += w + 2;
     }
 
     // --- Right: Complete Functional macOS 27 Status Strip + Background Tray Icons ---
@@ -414,8 +457,10 @@ pub fn render_topbar(
                 draw_bar_hover(&mut c, slot.x, slot.w, bar_h, is_hov, live.search_open, cfg.dark_mode, false);
                 c.draw_search_icon_themed(slot.x as f32 + 11.0, mid_y, fg);
             }
-            TopBarAction::OpenInputLang => {
-                draw_bar_hover(&mut c, slot.x, slot.w, bar_h, is_hov, live.keyboard_open, cfg.dark_mode, false);
+            TopBarAction::OpenInputLang(_) => {
+                let is_act = matches!(live.active_popover, TopPopoverKind::InputLang { .. })
+                    || live.keyboard_open;
+                draw_bar_hover(&mut c, slot.x, slot.w, bar_h, is_hov, is_act, cfg.dark_mode, false);
                 let lang = std::str::from_utf8(&live.input_lang).unwrap_or("EN");
                 if cfg.dark_mode {
                     c.draw_text_shadow(lang, slot.x, 0, slot.w, bar_h, 12, 1, 1, fg);
@@ -541,6 +586,7 @@ pub fn hit_test_topbar(
     lx: i32,
     screen_w: i32,
     active_app: &str,
+    active_exe: &str,
     media_playing: bool,
     tray_expanded: bool,
     tray_count: usize,
@@ -555,8 +601,10 @@ pub fn hit_test_topbar(
         return TopBarAction::OpenAppMenu(app_x);
     }
     let mut mx = app_x + app_w + 2;
-    for (i, (_, w)) in MENU_ITEMS.iter().enumerate() {
-        if lx >= mx && lx <= mx + *w {
+    let visible_menus = crate::glass_menu::visible_topbar_menu_indices(active_app, active_exe);
+    for &i in visible_menus {
+        let (_, w) = MENU_ITEMS[i];
+        if lx >= mx && lx <= mx + w {
             return match i {
                 0 => TopBarAction::OpenFileMenu(mx),
                 1 => TopBarAction::OpenEditMenu(mx),
@@ -566,7 +614,7 @@ pub fn hit_test_topbar(
                 _ => TopBarAction::OpenHelpMenu(mx),
             };
         }
-        mx += *w + 2;
+        mx += w + 2;
     }
 
     for slot in right_slots(screen_w, media_playing, tray_expanded, tray_count) {

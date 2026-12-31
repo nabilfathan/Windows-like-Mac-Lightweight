@@ -704,6 +704,11 @@ impl GpuGlassWindow {
         });
     }
 
+    /// Pure GPU opacity update (used for smooth fullscreen hide/show without re-uploading pixels).
+    pub fn set_opacity(&mut self, opacity: f32) {
+        let _ = self.root.SetOpacity(opacity.clamp(0.0, 1.0));
+    }
+
     /// Pure GPU HWND reposition (used for Dock auto-hide slide).
     pub fn move_window_only(&mut self, x: i32, y: i32) {
         if x != self.win_x || y != self.win_y {
